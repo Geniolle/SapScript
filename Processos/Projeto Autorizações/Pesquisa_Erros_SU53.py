@@ -353,7 +353,7 @@ def obter_campos_obrigatorios_objeto_sap(objeto: str, conn: Optional[Any] = None
                 {"FIELDNAME": "FIEL3"}, {"FIELDNAME": "FIEL4"},
                 {"FIELDNAME": "FIEL5"}, {"FIELDNAME": "FIEL6"},
                 {"FIELDNAME": "FIEL7"}, {"FIELDNAME": "FIEL8"},
-                {"FIELDNAME": "FIEL9"}, {"FIELDNAME": "FIE10"}
+                {"FIELDNAME": "FIEL9"}, {"FIELDNAME": "FIEL0"}
             ],
             ROWCOUNT=1
         )
@@ -1092,7 +1092,11 @@ def executar_atualizacao_objeto_rfc(
 
             # 1. Ler valores e autorizações já existentes na role para este objeto (AGR_1251)
             # de modo a consolidar numa única instância e evitar criar múltiplas autorizações separadas.
-            valores_consolidados = {campo: set(str(v).split(",")) for campo, v in plano["campos"].items()}
+            valores_consolidados = {
+                campo.strip().upper(): {x.strip().upper() for x in str(v).split(",") if x.strip()}
+                for campo, v in plano["campos"].items()
+                if str(campo).strip()
+            }
             try:
                 res_existentes = conn.call(
                     "RFC_READ_TABLE",
@@ -1132,7 +1136,7 @@ def executar_atualizacao_objeto_rfc(
                             "FIELD": campo.strip().upper(),
                             "LOW": v_clean,
                             "HIGH": "",
-                            "LFDNR": "000000",
+                            "LFDNR": "000",
                             "MODIFIER": "CSILVA",
                             "MODDATE": ts_agora,
                             "MODTIME": hora_agora
@@ -1147,7 +1151,7 @@ def executar_atualizacao_objeto_rfc(
                     REBUILD_AUTH_DATA="X",
                     MANUAL_AUTHS=manual_auths
                 )
-            except Exception as e_auto:
+            except Exception:
                 # Se falhar com REBUILD_AUTH_DATA='X', tenta fallback sem rebuild
                 try:
                     conn.call(
@@ -1162,31 +1166,61 @@ def executar_atualizacao_objeto_rfc(
                     pass
 
             # Gerar perfil e ajustar utilizadores (User Comparison / Ajustar Utilizadores)
+            erros_gen = []
             try:
                 res_gen = conn.call("PRGN_GEN_PROFILES_FOR_ROLES", IV_USERCOMPARE="X", IT_ROLES=[{"AGR_NAME": role}])
                 erros_gen = [r for r in res_gen.get("ET_RETURN", []) if str(r.get("TYPE", "")).upper() in ("E", "A")]
-                if erros_gen:
-                    msg_eg = "; ".join([str(e.get("MESSAGE", "")) for e in erros_gen])
-                    print(f"     {CLR_Y}[AVISO geração/ajuste]: {msg_eg}{CLR_RST}")
-                else:
-                    print(f"     {CLR_G}[OK] Perfil gerado e utilizadores ajustados com sucesso (User Comparison OK){CLR_RST}")
             except Exception as e_gen:
                 print(f"     {CLR_Y}[AVISO geração]: {e_gen}{CLR_RST}")
 
-            # Validar semáforo e auto-regenerar caso permaneça amarelo
+            # Validar semáforo e, se permanecer amarelo/com erro de campo em falta,
+            # eliminar o objeto (OBJCTS_EXCL), gerar e voltar a adicionar com todos os campos obrigatórios.
             try:
                 st = conn.call("PRGN_CHECK_PROFILE_STATUS_RFC", ACTIVITY_GROUP=role, TRANSACTIONS_CHANGED="")
                 led = str(st.get("LED_COLOR") or "").strip().upper()
                 msg = str(st.get("MESSAGE_TEXT") or "").strip()
-                if led != "GREEN":
-                    # Segunda tentativa: auto-gerar perfil com os dados manuais persistidos e forçar geração
+                if led != "GREEN" or erros_gen:
+                    print(f"     {CLR_C}-> A recriar objeto {nome_objeto} (eliminar -> gerar -> voltar a adicionar com campos obrigatórios)...{CLR_RST}")
+                    try:
+                        conn.call(
+                            "PRGN_AUTO_GENERATE_PROFILE_NEW",
+                            ACTIVITY_GROUP=role,
+                            GENERATE_PROFILE="X",
+                            NO_DIALOG="X",
+                            REBUILD_AUTH_DATA="X",
+                            OBJCTS_EXCL=[{"SIGN": "I", "OPTION": "EQ", "LOW": nome_objeto, "HIGH": ""}]
+                        )
+                    except Exception:
+                        pass
                     try:
                         conn.call("PRGN_GEN_PROFILES_FOR_ROLES", IV_USERCOMPARE="X", IT_ROLES=[{"AGR_NAME": role}])
+                    except Exception:
+                        pass
+                    try:
+                        conn.call(
+                            "PRGN_AUTO_GENERATE_PROFILE_NEW",
+                            ACTIVITY_GROUP=role,
+                            GENERATE_PROFILE="X",
+                            NO_DIALOG="X",
+                            REBUILD_AUTH_DATA="",
+                            MANUAL_AUTHS=manual_auths
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        res_gen = conn.call("PRGN_GEN_PROFILES_FOR_ROLES", IV_USERCOMPARE="X", IT_ROLES=[{"AGR_NAME": role}])
+                        erros_gen = [r for r in res_gen.get("ET_RETURN", []) if str(r.get("TYPE", "")).upper() in ("E", "A")]
                         st = conn.call("PRGN_CHECK_PROFILE_STATUS_RFC", ACTIVITY_GROUP=role, TRANSACTIONS_CHANGED="")
                         led = str(st.get("LED_COLOR") or "").strip().upper()
                         msg = str(st.get("MESSAGE_TEXT") or "").strip()
                     except Exception:
                         pass
+
+                if erros_gen:
+                    msg_eg = "; ".join([str(e.get("MESSAGE", "")) for e in erros_gen])
+                    print(f"     {CLR_Y}[AVISO geração/ajuste]: {msg_eg}{CLR_RST}")
+                else:
+                    print(f"     {CLR_G}[OK] Perfil gerado e utilizadores ajustados com sucesso (User Comparison OK){CLR_RST}")
 
                 if led == "GREEN":
                     print(f"     {CLR_G}[SEMÁFORO {env}] 🟢 {led} - {msg}{CLR_RST}")
