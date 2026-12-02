@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 import time
 from dataclasses import dataclass
@@ -13,6 +14,36 @@ BOOL_TRUE = {"1", "true", "yes", "on", "sim", "s"}
 SECOND_ENTER_DELAY_S = 2.0
 WINDOW_MODE_MINIMIZE = {"minimize", "minimizar", "hidden", "hide", "ocultar", "quiet"}
 WINDOW_MODE_SHOW = {"show", "mostrar", "visible", "visivel", "exibir"}
+
+
+def _ensure_dev_gui_scripting_via_rfc(target: "SapTarget") -> None:
+    if target.system_name != "S4D":
+        return
+
+    project_dir = Path(__file__).resolve().parent
+    rfc_python = project_dir / ".venv-rfc" / "Scripts" / "python.exe"
+    if not rfc_python.exists():
+        raise RuntimeError(f"Python RFC não encontrado: {rfc_python}")
+
+    run = subprocess.run(
+        [str(rfc_python), "-m", "sap_rfc.sap_gui_scripting_cli", "--environment", "DEV"],
+        cwd=str(project_dir),
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+        shell=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        payload = json.loads(str(run.stdout or "").strip())
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Ativação RFC do SAP GUI Scripting devolveu resposta inválida.") from exc
+    if run.returncode != 0 or not payload.get("ok"):
+        raise RuntimeError(str(payload.get("message") or "Não foi possível ativar SAP GUI Scripting em DEV."))
 
 
 @dataclass
@@ -418,6 +449,20 @@ def _get_scripting_engine(target: SapTarget, win32_client):
 
     sap = _get_sap()
     if not sap:
+        # Se existir algum processo saplogon em background sem janela ou zumbi,
+        # pode impedir a nova instância de registrar a interface COM na ROT.
+        try:
+            import psutil
+            for p in psutil.process_iter(["pid", "name"]):
+                if (p.info["name"] or "").lower() == "saplogon.exe":
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            time.sleep(1)
+        except Exception:
+            pass
+
         saplogon = Path(target.saplogon_path)
         if not saplogon.exists():
             raise RuntimeError(f"SAP Logon nao encontrado em: {target.saplogon_path}")
@@ -425,7 +470,7 @@ def _get_scripting_engine(target: SapTarget, win32_client):
             os.startfile(str(saplogon))
         except Exception:
             subprocess.Popen([str(saplogon)], shell=False)
-        for _ in range(20):
+        for _ in range(35):
             time.sleep(1)
             sap = _get_sap()
             if sap:
@@ -480,6 +525,8 @@ def validate_session_strictly(session, expected_system: str, expected_client: st
 
 def ensure_sap_access(target: SapTarget, timeout_s: int = 40):
     _validate_target(target)
+    _ensure_dev_gui_scripting_via_rfc(target)
+    _ensure_desktop_attach()
 
     pythoncom, win32_client = _import_sap_com()
     pythoncom.CoInitialize()

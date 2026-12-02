@@ -200,6 +200,72 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  position: relative;
+}
+
+.worker-control-trigger {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.worker-control-trigger:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+.worker-control-menu {
+  display: grid;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.worker-control-menu[hidden] {
+  display: none;
+}
+
+.worker-control-menu button {
+  width: 100%;
+  padding: 8px 10px;
+  color: #e5e7eb;
+  text-align: left;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.worker-control-menu button:hover:not(:disabled),
+.worker-control-menu button:focus-visible {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(96, 165, 250, 0.55);
+  outline: none;
+}
+
+.worker-control-menu button:disabled {
+  color: #6b7280;
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.worker-control-menu .worker-control-cancel {
+  color: #fbbf24;
+}
+
+.worker-control-feedback {
+  min-height: 0;
+  color: #fbbf24;
+  font-size: 0.7rem;
+  line-height: 1.35;
 }
 
 .sidebar-footer-header {

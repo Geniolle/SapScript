@@ -23,6 +23,14 @@ INTERNAL_TASKS = {
     "f110_payment",
 }
 
+WORKER_CONTROL_ACTIONS = {"start", "stop", "restart"}
+WORKER_CONTROL_ACTIVE_STATES = {
+    "waiting_for_job",
+    "pending_controller",
+    "executing",
+    "reconciling",
+}
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -75,6 +83,25 @@ def init_db() -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN is_archived INTEGER DEFAULT 0")
         except sqlite3.OperationalError:
             pass
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS worker_control (
+                worker_name TEXT PRIMARY KEY,
+                command_id INTEGER NOT NULL DEFAULT 0,
+                action TEXT,
+                command_state TEXT NOT NULL DEFAULT 'idle',
+                desired_state TEXT NOT NULL DEFAULT 'running',
+                controller_name TEXT,
+                controller_last_seen TEXT,
+                worker_last_seen TEXT,
+                worker_pid INTEGER,
+                message TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
 
         conn.execute(
             """
@@ -628,6 +655,121 @@ def update_salsa_ticket_extracted_field(ticket_key: str, field_name: str, value:
     return get_salsa_ticket_analysis(clean_key)
 
 
+def update_salsa_ticket_classification(ticket_key: str, classification: str) -> Optional[dict[str, Any]]:
+    """Persists a manual classification change for a ticket analysis."""
+    clean_key = ticket_key.strip().upper()
+    clean_class = classification.strip().upper()
+    now = utc_now()
+
+    with get_connection() as conn:
+        cur = conn.execute(
+            "SELECT * FROM salsa_it_ticket_analysis WHERE ticket_key = ?",
+            (clean_key,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+
+        missing_info = json.loads(row["missing_info_json"] or "[]")
+        extracted_data = json.loads(row["extracted_data_json"] or "{}")
+        status = row["status"]
+        requires_human = row["requires_human_review"]
+
+        if clean_class in {"SEM_CONTEXTO", "AMBIGUOUS", "INSUFFICIENT_INFORMATION", "POSSIBLE_MISCATEGORIZATION", "OTHER_ACCESS"}:
+            status = "REVISION_REQUIRED"
+            requires_human = 1
+        else:
+            missing_info = [
+                m for m in missing_info
+                if m not in {
+                    "Classificação manual do pedido FI Outros",
+                    "Contexto do pedido de cadeia de pesquisa",
+                }
+            ]
+            extracted_data["missing_information"] = list(missing_info)
+            status = "LEVEL_1_COMPLETED"
+            requires_human = 1 if missing_info else 0
+
+        conn.execute(
+            """
+            UPDATE salsa_it_ticket_analysis SET
+                classification = ?,
+                status = ?,
+                missing_info_json = ?,
+                extracted_data_json = ?,
+                requires_human_review = ?,
+                updated_at = ?
+            WHERE ticket_key = ?
+            """,
+            (
+                clean_class,
+                status,
+                json.dumps(missing_info, ensure_ascii=False),
+                json.dumps(extracted_data, ensure_ascii=False),
+                requires_human,
+                now,
+                clean_key,
+            ),
+        )
+        conn.commit()
+
+    return get_salsa_ticket_analysis(clean_key)
+
+
+def update_salsa_ticket_attachment_summary(
+    ticket_key: str, attachment_summary: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    """Persists attachment_summary and records identified XLSX attachments in evidences without overwriting manual classification."""
+    clean_key = ticket_key.strip().upper()
+    now = utc_now()
+
+    with get_connection() as conn:
+        cur = conn.execute(
+            "SELECT * FROM salsa_it_ticket_analysis WHERE ticket_key = ?",
+            (clean_key,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+
+        extracted_data = json.loads(row["extracted_data_json"] or "{}")
+        evidences = json.loads(row["evidences_json"] or "[]")
+        extracted_data["attachment_summary"] = attachment_summary or None
+
+        files = [
+            f for f in ((attachment_summary or {}).get("files") or [])
+            if isinstance(f, dict) and not f.get("error") and f.get("file")
+        ]
+        for f in files:
+            sheet = str(f.get("sheet") or "").strip()
+            ev_text = (
+                f"Anexo XLSX identificado: {f['file']} (folha {sheet})"
+                if sheet
+                else f"Anexo XLSX identificado: {f['file']}"
+            )
+            if ev_text not in evidences:
+                evidences.append(ev_text)
+
+        conn.execute(
+            """
+            UPDATE salsa_it_ticket_analysis SET
+                extracted_data_json = ?,
+                evidences_json = ?,
+                updated_at = ?
+            WHERE ticket_key = ?
+            """,
+            (
+                json.dumps(extracted_data, ensure_ascii=False),
+                json.dumps(evidences, ensure_ascii=False),
+                now,
+                clean_key,
+            ),
+        )
+        conn.commit()
+
+    return get_salsa_ticket_analysis(clean_key)
+
+
 def update_salsa_ticket_hr_data(ticket_key: str, hr_data: dict[str, str]) -> Optional[dict[str, Any]]:
     """Persist a validated HR lookup result in the ticket analysis."""
     clean_key = ticket_key.strip().upper()
@@ -820,6 +962,237 @@ def row_to_job(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _ensure_worker_control(conn: sqlite3.Connection, worker_name: str) -> sqlite3.Row:
+    worker_name = worker_name.strip()
+    if not worker_name:
+        raise ValueError("worker_name é obrigatório.")
+    row = conn.execute(
+        "SELECT * FROM worker_control WHERE worker_name = ?", (worker_name,)
+    ).fetchone()
+    if row:
+        return row
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO worker_control (
+            worker_name, command_id, action, command_state, desired_state,
+            controller_name, controller_last_seen, worker_last_seen, worker_pid,
+            message, created_at, updated_at
+        ) VALUES (?, 0, NULL, 'idle', 'running', NULL, NULL, NULL, NULL, '', ?, ?)
+        """,
+        (worker_name, now, now),
+    )
+    return conn.execute(
+        "SELECT * FROM worker_control WHERE worker_name = ?", (worker_name,)
+    ).fetchone()
+
+
+def _row_to_worker_control(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "worker_name": row["worker_name"],
+        "command_id": int(row["command_id"]),
+        "action": row["action"],
+        "command_state": row["command_state"],
+        "desired_state": row["desired_state"],
+        "controller_name": row["controller_name"],
+        "controller_last_seen": row["controller_last_seen"],
+        "worker_last_seen": row["worker_last_seen"],
+        "worker_pid": row["worker_pid"],
+        "message": row["message"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def get_worker_control(worker_name: str) -> dict[str, Any]:
+    with get_connection() as conn:
+        row = _ensure_worker_control(conn, worker_name)
+    return _row_to_worker_control(row)
+
+
+def create_worker_command(worker_name: str, action: str) -> dict[str, Any]:
+    worker_name = worker_name.strip()
+    action = action.strip().lower()
+    if action not in WORKER_CONTROL_ACTIONS:
+        raise ValueError("Ação de controlo inválida.")
+    now = utc_now()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _ensure_worker_control(conn, worker_name)
+        if current["command_state"] in WORKER_CONTROL_ACTIVE_STATES:
+            raise RuntimeError("Já existe uma ação do worker em curso.")
+        has_running_job = conn.execute(
+            "SELECT 1 FROM jobs WHERE state = 'running' AND worker_name = ? LIMIT 1",
+            (worker_name,),
+        ).fetchone() is not None
+        command_state = (
+            "waiting_for_job"
+            if action in {"stop", "restart"} and has_running_job
+            else "pending_controller"
+        )
+        desired_state = "stopped" if action == "stop" else "running"
+        command_id = int(current["command_id"]) + 1
+        conn.execute(
+            """
+            UPDATE worker_control
+            SET command_id = ?, action = ?, command_state = ?, desired_state = ?,
+                message = '', created_at = ?, updated_at = ?
+            WHERE worker_name = ?
+            """,
+            (command_id, action, command_state, desired_state, now, now, worker_name),
+        )
+        row = conn.execute(
+            "SELECT * FROM worker_control WHERE worker_name = ?", (worker_name,)
+        ).fetchone()
+    return _row_to_worker_control(row)
+
+
+def cancel_worker_command(worker_name: str, command_id: int) -> dict[str, Any]:
+    worker_name = worker_name.strip()
+    now = utc_now()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _ensure_worker_control(conn, worker_name)
+        if int(current["command_id"]) != int(command_id):
+            raise RuntimeError("O comando já não é o comando atual.")
+        if current["command_state"] != "waiting_for_job":
+            raise RuntimeError("A ação já não pode ser cancelada.")
+        conn.execute(
+            """
+            UPDATE worker_control
+            SET command_state = 'cancelled', desired_state = 'running',
+                message = 'Ação cancelada.', updated_at = ?
+            WHERE worker_name = ?
+            """,
+            (now, worker_name),
+        )
+        row = conn.execute(
+            "SELECT * FROM worker_control WHERE worker_name = ?", (worker_name,)
+        ).fetchone()
+    return _row_to_worker_control(row)
+
+
+def record_controller_heartbeat(
+    worker_name: str,
+    controller_name: str,
+    worker_pid: int | None,
+    worker_running: bool,
+) -> dict[str, Any]:
+    worker_name = worker_name.strip()
+    controller_name = controller_name.strip()
+    if not controller_name:
+        raise ValueError("controller_name é obrigatório.")
+    now = utc_now()
+    with get_connection() as conn:
+        _ensure_worker_control(conn, worker_name)
+        conn.execute(
+            """
+            UPDATE worker_control
+            SET controller_name = ?, controller_last_seen = ?,
+                worker_last_seen = ?, worker_pid = ?, updated_at = ?
+            WHERE worker_name = ?
+            """,
+            (
+                controller_name,
+                now,
+                now if worker_running else None,
+                int(worker_pid) if worker_running and worker_pid else None,
+                now,
+                worker_name,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM worker_control WHERE worker_name = ?", (worker_name,)
+        ).fetchone()
+    return _row_to_worker_control(row)
+
+
+def claim_worker_command(worker_name: str, command_id: int) -> dict[str, Any]:
+    worker_name = worker_name.strip()
+    now = utc_now()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _ensure_worker_control(conn, worker_name)
+        if int(current["command_id"]) != int(command_id):
+            raise RuntimeError("O comando já não é o comando atual.")
+        if current["command_state"] != "pending_controller":
+            raise RuntimeError("O comando não está disponível para execução.")
+        conn.execute(
+            "UPDATE worker_control SET command_state = 'executing', updated_at = ? WHERE worker_name = ?",
+            (now, worker_name),
+        )
+        row = conn.execute(
+            "SELECT * FROM worker_control WHERE worker_name = ?", (worker_name,)
+        ).fetchone()
+    return _row_to_worker_control(row)
+
+
+def complete_worker_command(
+    worker_name: str,
+    command_id: int,
+    outcome: str,
+    message: str,
+) -> dict[str, Any]:
+    worker_name = worker_name.strip()
+    outcome = outcome.strip().lower()
+    if outcome not in {"succeeded", "failed", "reconciling"}:
+        raise ValueError("Resultado de controlo inválido.")
+    now = utc_now()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _ensure_worker_control(conn, worker_name)
+        if int(current["command_id"]) != int(command_id):
+            raise RuntimeError("O comando já não é o comando atual.")
+        if current["command_state"] not in {"pending_controller", "executing", "reconciling"}:
+            raise RuntimeError("O comando não aceita resultado neste estado.")
+        conn.execute(
+            """
+            UPDATE worker_control
+            SET command_state = ?, message = ?, updated_at = ?
+            WHERE worker_name = ?
+            """,
+            (outcome, str(message or "")[:500], now, worker_name),
+        )
+        row = conn.execute(
+            "SELECT * FROM worker_control WHERE worker_name = ?", (worker_name,)
+        ).fetchone()
+    return _row_to_worker_control(row)
+
+
+def get_worker_poll_control(worker_name: str) -> dict[str, Any]:
+    worker_name = worker_name.strip()
+    now = utc_now()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _ensure_worker_control(conn, worker_name)
+        has_running_job = conn.execute(
+            "SELECT 1 FROM jobs WHERE state = 'running' AND worker_name = ? LIMIT 1",
+            (worker_name,),
+        ).fetchone() is not None
+        if current["command_state"] == "waiting_for_job" and not has_running_job:
+            conn.execute(
+                """
+                UPDATE worker_control
+                SET command_state = 'pending_controller', updated_at = ?
+                WHERE worker_name = ?
+                """,
+                (now, worker_name),
+            )
+            current = conn.execute(
+                "SELECT * FROM worker_control WHERE worker_name = ?", (worker_name,)
+            ).fetchone()
+        shutdown_requested = (
+            current["action"] in {"stop", "restart"}
+            and current["command_state"] in {"pending_controller", "executing"}
+            and not has_running_job
+        )
+        return {
+            "shutdown_requested": shutdown_requested,
+            "command_id": int(current["command_id"]) if shutdown_requested else None,
+            "action": current["action"] if shutdown_requested else None,
+        }
+
+
 def create_job(task: str, params: dict[str, Any]) -> dict[str, Any]:
     job_id = str(uuid.uuid4())
     now = utc_now()
@@ -912,6 +1285,14 @@ def claim_next_job(worker_name: str) -> dict[str, Any] | None:
 
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
+
+        control = _ensure_worker_control(conn, worker_name)
+        if (
+            control["action"] in {"stop", "restart"}
+            and control["command_state"] in WORKER_CONTROL_ACTIVE_STATES
+        ):
+            conn.commit()
+            return None
 
         row = conn.execute(
             "SELECT * FROM jobs WHERE state = 'pending' ORDER BY created_at ASC LIMIT 1"
@@ -1325,17 +1706,21 @@ def list_jira_tickets(
     with get_connection() as conn:
         if exclude_closed:
             query = """
-                SELECT * FROM jira_tickets
-                WHERE lower(status) NOT IN ('done', 'concluído', 'resolvido', 'fechada', 'closed', 'cancelled', 'fechado')
-                ORDER BY updated_at DESC
+                SELECT jt.*, sa.classification AS salsa_classification
+                FROM jira_tickets jt
+                LEFT JOIN salsa_it_ticket_analysis sa ON UPPER(sa.ticket_key) = UPPER(jt.key)
+                WHERE lower(jt.status) NOT IN ('done', 'concluído', 'resolvido', 'fechada', 'closed', 'cancelled', 'fechado')
+                ORDER BY jt.updated_at DESC
                 LIMIT ?
             """
         else:
             query = """
-                SELECT * FROM jira_tickets
+                SELECT jt.*, sa.classification AS salsa_classification
+                FROM jira_tickets jt
+                LEFT JOIN salsa_it_ticket_analysis sa ON UPPER(sa.ticket_key) = UPPER(jt.key)
                 ORDER BY
-                    CASE WHEN lower(status) IN ('done', 'concluído', 'resolvido', 'fechada', 'closed', 'cancelled', 'fechado') THEN 1 ELSE 0 END,
-                    updated_at DESC
+                    CASE WHEN lower(jt.status) IN ('done', 'concluído', 'resolvido', 'fechada', 'closed', 'cancelled', 'fechado') THEN 1 ELSE 0 END,
+                    jt.updated_at DESC
                 LIMIT ?
             """
         rows = conn.execute(query, (limit,)).fetchall()
@@ -1363,6 +1748,9 @@ def list_jira_tickets(
             if "linked_keys" in row.keys() and row["linked_keys"]
             else [],
             "resolved_at": row["resolved_at"] if "resolved_at" in row.keys() else "",
+            "salsa_classification": row["salsa_classification"]
+            if "salsa_classification" in row.keys() and row["salsa_classification"]
+            else "",
         }
         for row in rows
     ]

@@ -1989,7 +1989,7 @@ def _run_ticket_credentials_resolve(params: dict[str, Any]) -> tuple[str, str]:
         raise SapExecutionError("Ticket e utilizador são obrigatórios para publicar as credenciais.")
 
     try:
-        from web_api.jira_client import add_jira_comment, get_jira_issue_transitions, transition_jira_issue
+        from web_api.jira_client import add_jira_comment, fetch_ticket_details, get_jira_issue_transitions, transition_jira_issue
     except Exception as exc:
         raise SapExecutionError(f"Não foi possível importar o cliente Jira: {exc}") from exc
 
@@ -2000,7 +2000,16 @@ def _run_ticket_credentials_resolve(params: dict[str, Any]) -> tuple[str, str]:
     transitions = get_jira_issue_transitions(ticket_key)
     resolved = next((t for t in transitions if "resolv" in str(t.get("name") or "").lower()), None)
     if not resolved:
-        raise SapExecutionError(f"Transição para Resolved não disponível em {ticket_key}.")
+        # Já Resolvido: não republica o comentário (evita duplicar a password no Jira).
+        current = str((fetch_ticket_details(ticket_key) or {}).get("status") or "").strip()
+        if current.lower() in {"resolvido", "resolved", "done", "concluído", "concluido", "fechado", "closed"}:
+            payload = {"ok": True, "status": "ALREADY_RESOLVED", "ticket_key": ticket_key, "username": username, "transition": current}
+            log_lines = [
+                f"Ticket {ticket_key} já estava em '{current}'.",
+                "Credenciais não republicadas (evita comentário duplicado).",
+            ]
+            return json.dumps(payload, ensure_ascii=False), "\n".join(log_lines)
+        raise SapExecutionError(f"Transição para Resolved não disponível em {ticket_key} (estado atual: {current or 'desconhecido'}).")
 
     if not add_jira_comment(ticket_key, build_initial_credentials_comment(username, password)):
         raise SapExecutionError(f"Falha ao publicar o comentário em {ticket_key}.")
@@ -2638,7 +2647,7 @@ def _run_projeto_perfil_task(action: str, params: dict[str, Any]) -> tuple[str, 
 
 def _run_otpm_excel_validate(params: dict[str, Any]) -> tuple[str, str]:
     _prepare_project_imports()
-    from sap_rfc.otpm_service import validate_otpm_excel_via_rfc
+    from pfcg.pfcg_create_rfc_service import validate_otpm_excel_rfc as validate_otpm_excel_via_rfc
 
     file_path = str(params.get("excel_path") or params.get("file_path") or "").strip()
     environment = str(params.get("environment") or "DEV").strip().upper()
@@ -2660,7 +2669,7 @@ def _run_otpm_excel_validate(params: dict[str, Any]) -> tuple[str, str]:
 
 def _run_otpm_dry_run(params: dict[str, Any]) -> tuple[str, str]:
     _prepare_project_imports()
-    from sap_rfc.otpm_service import validate_otpm_excel_via_rfc
+    from pfcg.pfcg_create_rfc_service import validate_otpm_excel_rfc as validate_otpm_excel_via_rfc
 
     file_path = str(params.get("excel_path") or params.get("file_path") or "").strip()
     environment = str(params.get("environment") or "DEV").strip().upper()
@@ -2706,6 +2715,39 @@ def _run_otpm_dry_run(params: dict[str, Any]) -> tuple[str, str]:
     return status_json, log
 
 
+def _find_request_by_text(environment: str, text: str) -> str:
+    """Procura por texto/Jira key na descrição das requests de transporte via RFC (E070/E07T via search_transport_requests_rfc).
+
+    Elimina 100% qualquer abertura de janela SAP GUI / SE09 / pesquisar_request.py para busca de requests.
+    """
+    from pfcg.pfcg_create_rfc_service import search_transport_requests_rfc
+
+    target_env = str(environment or "DEV").strip().upper()
+    payload = search_transport_requests_rfc(target_env)
+    if not payload.get("ok"):
+        raise SapExecutionError(f"Pesquisa RFC de requests falhou: {payload.get('message')}")
+
+    requests_list = payload.get("requests") or []
+    target_text = str(text or "").strip().upper()
+
+    # Priorizar requests principais Customizing (W) ou Workbench (K)
+    matches_w = []
+    matches_all = []
+    for item in requests_list:
+        desc = str(item.get("description") or "").upper()
+        req_id = str(item.get("request") or "").strip()
+        trtype = str(item.get("trtype") or "").upper()
+        if target_text in desc:
+            matches_all.append(req_id)
+            if trtype in ("W", "K", "C"):
+                matches_w.append(req_id)
+
+    candidates = matches_w or matches_all
+    if len(candidates) > 1:
+        raise SapExecutionError(f"Mais de uma request aberta contém '{text}': {', '.join(candidates)}. Indique a correta.")
+    return candidates[0] if candidates else ""
+
+
 def _run_otpm_execute(params: dict[str, Any]) -> tuple[str, str]:
     """Execução da criação e atribuição OTPM via SAP GUI através do worker Windows."""
     _prepare_project_imports()
@@ -2718,10 +2760,26 @@ def _run_otpm_execute(params: dict[str, Any]) -> tuple[str, str]:
         raise SapExecutionError(f"Ficheiro Excel não encontrado: {file_path}")
 
     # Re-validação de segurança antes da escrita
-    from sap_rfc.otpm_service import validate_otpm_excel_via_rfc
+    from pfcg.pfcg_create_rfc_service import validate_otpm_excel_rfc as validate_otpm_excel_via_rfc
     pre_val = validate_otpm_excel_via_rfc(file_path=file_path, environment=environment)
     if not pre_val.get("ok"):
         raise SapExecutionError(f"Re-validação RFC de segurança falhou: {pre_val.get('message')}")
+
+    # A criação usa SAP GUI; garantir login antes de qualquer fallback RFC -> GUI.
+    try:
+        from sap_session import ensure_sap_access_from_env
+        sap_system = {"DEV": "S4D", "QAD": "S4Q", "PRD": "S4P"}.get(environment, "S4D")
+        ensure_sap_access_from_env(key=sap_system)
+    except Exception as exc:
+        raise SapExecutionError(
+            f"Não foi possível abrir/validar a sessão SAP em {environment}: {exc}"
+        ) from exc
+
+    # Request: procurar pela chave Jira ("{chave} - {título}") antes de deixar o script criar uma nova.
+    request_desc = str(params.get("request_description") or "").strip()
+    ticket_match = re.match(r"^([A-Z]+-\d+)\b", request_desc.upper())
+    if not req_number and ticket_match:
+        req_number = _find_request_by_text(environment, ticket_match.group(1))
 
     # Executar script Criar Atribuir Cadeias.py
     import importlib.util
@@ -2740,6 +2798,7 @@ def _run_otpm_execute(params: dict[str, Any]) -> tuple[str, str]:
         ambiente_cockpit=environment,
         request_ctx="COCKPIT",
         request_transporte=req_number or None,
+        request_description=request_desc,
         caminho_ficheiro=file_path,
         modo_nao_interativo=True,
         pedir_confirmacao=False,
@@ -2811,16 +2870,38 @@ def _run_ticket_attachment_summary(params: dict[str, Any]) -> tuple[str, str]:
         files = download_ticket_attachments_to_dir(ticket_key, str(base_dir), str(base_dir), only_xlsx=True, overwrite=True)
     except Exception as exc:
         raise SapExecutionError(f"Falha ao descarregar anexos do ticket {ticket_key}: {exc}") from exc
-    local_files = [str(base_dir / ticket_key / Path(f).name) for f in files]
+    local_files = [str(Path(f)) for f in files]
+    folder_path = str(Path(local_files[0]).parent) if local_files else str(base_dir / ticket_key)
     summaries = []
     for local in local_files:
         try:
             summaries.append(_summarize_cadeia_xlsx(local))
         except Exception as exc:
             summaries.append({"file": Path(local).name, "error": str(exc)})
-    payload = {"ticket_key": ticket_key, "folder": str(base_dir / ticket_key), "files": summaries}
-    log_lines = [f"Anexos xlsx de {ticket_key}: {len(local_files)}", f"Pasta: {base_dir / ticket_key}"]
+    payload = {"ticket_key": ticket_key, "folder": folder_path, "files": summaries}
+    log_lines = [f"Anexos xlsx de {ticket_key}: {len(local_files)}", f"Pasta: {folder_path}"]
     return json.dumps(payload, ensure_ascii=False), "\n".join(log_lines)
+
+
+def _run_ob74_excel_validate(params: dict[str, Any]) -> tuple[str, str]:
+    """Validação RFC READ-ONLY das regras OB74 do Excel contra a tabela TF123 no SAP via bridge .venv-rfc."""
+    _prepare_project_imports()
+    file_path = str(params.get("excel_path") or "").strip()
+    environment = str(params.get("environment") or "DEV").strip().upper()
+    if not file_path or not os.path.isfile(file_path):
+        raise SapExecutionError(f"Ficheiro Excel não encontrado: {file_path}")
+
+    from pfcg.pfcg_create_rfc_service import validate_ob74_excel_rfc
+
+    result = validate_ob74_excel_rfc(file_path=file_path, environment=environment)
+    summary = result.get("summary") or {}
+    log_lines = [
+        f"Validação RFC OB74 (TF123) em {environment}: {Path(file_path).name}",
+        f"OK={result.get('ok')} | Total={result.get('total_rows', 0)} | Criar={summary.get('criar', 0)} | Modificar={summary.get('modificar', 0)} | Iguais={summary.get('sem_alteracao', 0)}",
+    ]
+    if result.get("message"):
+        log_lines.append(f"Mensagem: {result.get('message')}")
+    return json.dumps(result, ensure_ascii=False), "\n".join(log_lines)
 
 
 TASK_HANDLERS: dict[str, "Any"] = {
@@ -2863,6 +2944,7 @@ TASK_HANDLERS: dict[str, "Any"] = {
     "obyc_excel_validate": lambda job, params: _run_obyc_excel_validate(params),
     "select_excel_file": lambda job, params: select_excel_file_on_windows(params),
     "otpm_excel_validate": lambda job, params: _run_otpm_excel_validate(params),
+    "ob74_excel_validate": lambda job, params: _run_ob74_excel_validate(params),
     "otpm_dry_run": lambda job, params: _run_otpm_dry_run(params),
     "otpm_execute": lambda job, params: _run_otpm_execute(params),
     "ping_status": _handle_ping_status,

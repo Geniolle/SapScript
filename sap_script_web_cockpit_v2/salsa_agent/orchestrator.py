@@ -35,7 +35,8 @@ from .models import (
 ELIGIBLE_PROJECT_DEFAULT = "IZ"
 ELIGIBLE_ASSIGNEE_DEFAULT = "Clayton Lopes"
 ELIGIBLE_ASSIGNEE_ID_DEFAULT = "601a7387332cbe007015180a"
-ELIGIBLE_PROCESS_DEFAULT = "CA Acessos,FI Extracto Cadeias de Pesquisa"
+ELIGIBLE_PROCESS_DEFAULT = "CA Acessos,FI Extracto Cadeias de Pesquisa,FI Outros"
+ELIGIBLE_SUPPLIER_DEFAULT = "Evolutive"
 CLOSED_STATUSES = {"done", "closed", "concluído", "resolvido", "fechado", "fechada", "cancelled"}
 
 
@@ -52,8 +53,9 @@ class SalsaAgentOrchestrator:
             "project": os.getenv("SALSA_AGENT_PROJECT", ELIGIBLE_PROJECT_DEFAULT).strip(),
             "assignee": os.getenv("SALSA_AGENT_ASSIGNEE", ELIGIBLE_ASSIGNEE_DEFAULT).strip(),
             "assignee_id": os.getenv("SALSA_AGENT_ASSIGNEE_ID", ELIGIBLE_ASSIGNEE_ID_DEFAULT).strip(),
-            # Lista separada por vírgulas: SALSA_AGENT_PROCESS="CA Acessos,FI Extracto Cadeias de Pesquisa"
+            # Lista separada por vírgulas: SALSA_AGENT_PROCESS="CA Acessos,FI Extracto Cadeias de Pesquisa,FI Outros"
             "process": os.getenv("SALSA_AGENT_PROCESS", ELIGIBLE_PROCESS_DEFAULT).strip(),
+            "supplier": os.getenv("SALSA_AGENT_SUPPLIER", ELIGIBLE_SUPPLIER_DEFAULT).strip(),
         }
 
     def check_eligibility(self, ticket: dict[str, Any]) -> Tuple[bool, str]:
@@ -97,7 +99,13 @@ class SalsaAgentOrchestrator:
         if not is_eligible_process:
             return False, f"Categoria/Processo ({process}) não corresponde a {cfg['process']}"
 
-        # 4. Status check
+        # 4. Supplier check
+        supplier = str(ticket.get("supplier") or "").strip()
+        required_supplier = cfg["supplier"]
+        if required_supplier and supplier.lower() != required_supplier.lower():
+            return False, f"Supplier ({supplier or 'vazio'}) não corresponde a {required_supplier}"
+
+        # 5. Status check
         status = str(ticket.get("status") or "").strip().lower()
         if status in CLOSED_STATUSES:
             return False, f"Ticket em estado concluído ({status})"
@@ -149,6 +157,10 @@ class SalsaAgentOrchestrator:
         process_category = str(details.get("categoria_sap") or (ticket_record.get("process") if ticket_record else "") or "")
         assignee = str(ticket_record.get("assignee") if ticket_record else ELIGIBLE_ASSIGNEE_DEFAULT)
         project = str(ticket_record.get("project") if ticket_record else ELIGIBLE_PROJECT_DEFAULT)
+        supplier = str(
+            (ticket_record.get("supplier") if ticket_record is not None else details.get("supplier") or ELIGIBLE_SUPPLIER_DEFAULT)
+            or ""
+        )
         status = str(details.get("status") or (ticket_record.get("status") if ticket_record else "Open"))
         requester = str(details.get("reporter") or (ticket_record.get("creator") if ticket_record else "") or "")
         comments = list(details.get("comments") or details.get("structured_comments") or [])
@@ -169,6 +181,7 @@ class SalsaAgentOrchestrator:
             "project": project,
             "assignee": assignee,
             "process": process_category,
+            "supplier": supplier,
             "status": status,
         }
 

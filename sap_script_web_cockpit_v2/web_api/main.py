@@ -5,13 +5,14 @@ import json
 import os
 import re
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import sys
 import requests
 
 from uuid import uuid4
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+from urllib.parse import urlsplit
 import time
 
 from dotenv import load_dotenv
@@ -83,6 +84,16 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from web_api.store import append_job_log, cancel_job, claim_next_job, complete_job, create_job, get_job, init_db, list_jobs, archive_job, unarchive_job, delete_job, update_job_params, reap_orphan_running_jobs, save_jira_tickets_to_db, list_jira_tickets, update_jira_ticket_assignee, update_jira_ticket_type_db, update_jira_ticket_status_db, update_jira_ticket_supplier_db, log_auto_trigger_entry, list_auto_trigger_log, has_active_job_for_ticket, clear_auto_trigger_log, delete_auto_trigger_log_entry, get_latest_sap_agent_analysis, save_jira_ticket_batch_only, create_agent_rule, list_agent_rules, update_agent_rule, delete_agent_rule, get_agent_rules_for_ticket, get_transacao_by_processo
+from web_api.store import (
+    cancel_worker_command,
+    claim_worker_command,
+    complete_worker_command,
+    create_worker_command,
+    get_connection,
+    get_worker_poll_control,
+    get_worker_control,
+    record_controller_heartbeat,
+)
 from web_api.jira_client import (
     fetch_jira_tickets_from_api,
     fetch_closed_jira_tickets,
@@ -141,6 +152,7 @@ import asyncio
 WORKER_TOKEN = os.getenv("WORKER_TOKEN", "").strip()
 if not WORKER_TOKEN or WORKER_TOKEN == "change-me":
     raise RuntimeError("WORKER_TOKEN não configurado no ambiente da API.")
+CONTROLLED_WORKER_NAME = os.getenv("CONTROLLED_WORKER_NAME", "SLS-PC11JSVQ").strip() or "SLS-PC11JSVQ"
 SAP_SCRIPT_PROJECT_DIR = os.getenv("SAP_SCRIPT_PROJECT_DIR", "").strip()
 UPLOADS_DIR = Path(os.getenv("UPLOADS_DIR", "/uploads"))
 UPLOADS_WINDOWS_DIR = os.getenv("UPLOADS_WINDOWS_DIR", "").strip()
@@ -221,6 +233,21 @@ class CompleteJobRequest(BaseModel):
     state: str
     status: str
     log: str = ""
+
+
+class WorkerControlCommandRequest(BaseModel):
+    action: Literal["start", "stop", "restart"]
+
+
+class WorkerControllerHeartbeatRequest(BaseModel):
+    controller_name: str
+    worker_pid: int | None = None
+    worker_running: bool = False
+
+
+class WorkerControllerResultRequest(BaseModel):
+    outcome: Literal["succeeded", "failed", "reconciling"]
+    message: str = ""
 
 
 def _prepare_project_imports() -> None:
@@ -579,8 +606,8 @@ async def sync_jira_tickets_loop() -> None:
         try:
             # Executa a busca HTTP em thread pool para evitar travar o event loop do FastAPI
             tickets = await asyncio.to_thread(_fetch_all_sync_tickets)
-            # Guarda na BD local sem destruir tickets ausentes por omissão.
-            await asyncio.to_thread(save_jira_tickets_to_db, tickets, False)
+            # Guarda na BD local e remove tickets que deixaram de existir/estar ativos no Jira (só se a sync trouxe resultados).
+            await asyncio.to_thread(save_jira_tickets_to_db, tickets, bool(tickets))
         except Exception as exc:
             print(f"[JIRA SYNC LOOP ERROR]: {exc}")
         await asyncio.sleep(POLL_SECONDS)
@@ -651,7 +678,7 @@ async def api_fetch_closed_jira_tickets(team: str, assignee: str, limit: int = 5
 async def api_force_jira_sync() -> dict[str, Any]:
     try:
         tickets = await asyncio.to_thread(_fetch_all_sync_tickets)
-        await asyncio.to_thread(save_jira_tickets_to_db, tickets, False)
+        await asyncio.to_thread(save_jira_tickets_to_db, tickets, bool(tickets))
         # Dispara sincronização histórica se necessário
         asyncio.create_task(historical_jira_sync())
         return {"status": "success", "synced_count": len(tickets)}
@@ -856,6 +883,7 @@ async def api_salsa_it_ticket_eligibility(ticket_key: str) -> dict[str, Any]:
         process = str(details.get("categoria_sap") or (ticket_record.get("process") if ticket_record else "") or "")
         assignee = str(ticket_record.get("assignee") if ticket_record else "Clayton Lopes")
         project = str(ticket_record.get("project") if ticket_record else "IZ")
+        supplier = str((ticket_record.get("supplier") if ticket_record is not None else details.get("supplier") or "") or "")
         status = str(ticket_record.get("status") if ticket_record else "Open")
 
         ticket_context = {
@@ -865,6 +893,7 @@ async def api_salsa_it_ticket_eligibility(ticket_key: str) -> dict[str, Any]:
             "project": project,
             "assignee": assignee,
             "process": process,
+            "supplier": supplier,
             "status": status,
         }
 
@@ -1001,6 +1030,51 @@ class SalsaExtractedDataUpdateRequest(BaseModel):
 
 class SalsaHrDataUpdateRequest(BaseModel):
     job_id: str
+
+
+class SalsaClassificationUpdateRequest(BaseModel):
+    classification: str
+
+
+@app.patch("/api/salsa-it-agent/tickets/{ticket_key}/classification")
+def api_salsa_it_update_ticket_classification(
+    ticket_key: str, payload: SalsaClassificationUpdateRequest
+) -> dict[str, Any]:
+    """Permite ao utilizador definir ou alterar manualmente a classificação do ticket."""
+    from salsa_agent.models import ClassificationCode
+    from web_api.store import update_salsa_ticket_classification
+
+    clean_key = ticket_key.strip().upper()
+    clean_class = payload.classification.strip().upper()
+    valid_codes = {c.value for c in ClassificationCode}
+    if clean_class not in valid_codes:
+        raise HTTPException(status_code=400, detail=f"Classificação '{clean_class}' inválida.")
+
+    updated = update_salsa_ticket_classification(clean_key, clean_class)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Ticket não encontrado para atualização de classificação.")
+    return {"status": "success", "analysis": updated}
+
+
+class SalsaAttachmentSummaryUpdateRequest(BaseModel):
+    job_id: str
+
+
+@app.patch("/api/salsa-it-agent/tickets/{ticket_key}/attachment-summary")
+def api_salsa_it_update_ticket_attachment_summary(
+    ticket_key: str, payload: SalsaAttachmentSummaryUpdateRequest
+) -> dict[str, Any]:
+    """Guarda o resumo dos anexos (xlsx) e regista evidência sem sobrescrever a classificação manual."""
+    from web_api.store import update_salsa_ticket_attachment_summary
+
+    clean_key = ticket_key.strip().upper()
+    summary = _salsa_attachment_summary_from_job(payload.job_id.strip(), clean_key)
+    if summary is None:
+        raise HTTPException(status_code=404, detail="Resumo do anexo não encontrado para este ticket.")
+    updated = update_salsa_ticket_attachment_summary(clean_key, summary)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Ticket não encontrado para atualização de anexo.")
+    return {"status": "success", "analysis": updated}
 
 
 @app.patch("/api/salsa-it-agent/tickets/{ticket_key}/extracted-data")
@@ -2409,6 +2483,57 @@ def api_salsa_it_otpm_validate_job(job_id: str) -> JSONResponse:
     return _json_no_store({"state": "succeeded", "result": result})
 
 
+class Ob74ValidateRequest(BaseModel):
+    environment: str = "DEV"
+    excel_path: str
+
+
+@app.post("/api/salsa-it-agent/ob74/validate")
+def api_salsa_it_ob74_validate(payload: Ob74ValidateRequest) -> JSONResponse:
+    """Inicia a validação RFC (READ-ONLY) das regras OB74 do Excel contra a tabela TF123."""
+    env = (payload.environment or "DEV").strip().upper()
+    if env not in {"DEV", "QAD", "PRD"}:
+        raise HTTPException(status_code=400, detail=f"Ambiente inválido: {env}")
+    excel_path = str(payload.excel_path or "").strip()
+    if not excel_path:
+        raise HTTPException(status_code=400, detail="Informe excel_path.")
+    file_name = Path(excel_path).name
+    try:
+        job = create_job("ob74_excel_validate", {"excel_path": excel_path, "environment": env, "file_name": file_name})
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Erro ao criar job de validação OB74: {exc}")
+    return _json_no_store({
+        "job_id": job["id"],
+        "state": job["state"],
+        "file_name": file_name,
+        "environment": env,
+    })
+
+
+@app.get("/api/salsa-it-agent/ob74/validate/{job_id}")
+def api_salsa_it_ob74_validate_job(job_id: str) -> JSONResponse:
+    """Consulta o progresso e resultado da validação RFC OB74 (TF123)."""
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job não encontrado.")
+    if job.get("task") != "ob74_excel_validate":
+        raise HTTPException(status_code=400, detail="Job não pertence à validação OB74.")
+    state = str(job.get("state") or "pending")
+    if state in {"pending", "running"}:
+        return _json_no_store({"state": state})
+    if state != "succeeded":
+        failure_msg = str(job.get("status") or "Falha na validação OB74 (TF123).").strip()
+        return _json_no_store({"state": "failed", "message": failure_msg})
+    status_raw = job.get("status")
+    try:
+        result = json.loads(status_raw) if isinstance(status_raw, str) else status_raw
+    except Exception:
+        result = None
+    if not isinstance(result, dict):
+        return _json_no_store({"state": "failed", "message": "Resultado inválido recebido do worker."})
+    return _json_no_store({"state": "succeeded", "result": result})
+
+
 @app.post("/api/salsa-it-agent/otpm/dry-run")
 def api_salsa_it_otpm_dry_run(payload: OtpmDryRunRequest) -> JSONResponse:
     """Executa a simulação (Dry-Run) sem alterações no SAP."""
@@ -3144,7 +3269,9 @@ def api_salsa_it_client_log(payload: SalsaClientLogRequest) -> JSONResponse:
     try:
         path = _salsa_log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
+        # Só o momento atual: um novo início de criação/reset substitui o conteúdo anterior.
+        new_flow = str(payload.event or "") in {"create_start", "reset_start", "cadeia_start"}
+        with path.open("w" if new_flow else "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
     except OSError as exc:
         print(f"[salsa-log] falha ao gravar log: {exc}", file=sys.stderr)
@@ -3944,6 +4071,13 @@ def api_worker_status() -> dict[str, Any]:
     global last_worker_ping
     now = time.time()
 
+    try:
+        control = get_worker_control(CONTROLLED_WORKER_NAME)
+        if _worker_timestamp_is_recent(control.get("worker_last_seen"), now):
+            return {"status": "online"}
+    except Exception:
+        pass
+
     # 1. Comunicação HTTP recente com a API (< 15s)
     if (now - last_worker_ping) < 15.0:
         return {"status": "online"}
@@ -3958,6 +4092,142 @@ def api_worker_status() -> dict[str, Any]:
         pass
 
     return {"status": "offline"}
+
+
+def _worker_timestamp_is_recent(value: str | None, now: float | None = None) -> bool:
+    if not value:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        current = datetime.fromtimestamp(now, tz=timezone.utc) if now is not None else datetime.now(timezone.utc)
+        return (current - parsed).total_seconds() < 15.0
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+def _worker_has_active_job(worker_name: str) -> bool:
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT 1 FROM jobs WHERE state = 'running' AND worker_name = ? LIMIT 1",
+            (worker_name,),
+        ).fetchone() is not None
+
+
+def _validate_worker_control_origin(request: Request) -> None:
+    if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+        raise HTTPException(status_code=403, detail="Pedido cross-site recusado.")
+    origin = request.headers.get("origin", "").strip()
+    if not origin:
+        return
+    origin_host = urlsplit(origin).netloc.lower()
+    request_host = request.headers.get("host", "").lower()
+    if not origin_host or origin_host != request_host:
+        raise HTTPException(status_code=403, detail="Origem do pedido inválida.")
+
+
+def _safe_worker_control_message(message: str) -> str:
+    safe = re.sub(r"\s+", " ", str(message or "")).strip()[:300]
+    if WORKER_TOKEN:
+        safe = safe.replace(WORKER_TOKEN, "[redacted]")
+    return safe
+
+
+def _public_worker_control_state() -> dict[str, Any]:
+    control = get_worker_control(CONTROLLED_WORKER_NAME)
+    return {
+        **control,
+        "controller_online": _worker_timestamp_is_recent(control.get("controller_last_seen")),
+        "worker_online": _worker_timestamp_is_recent(control.get("worker_last_seen")),
+        "active_job": _worker_has_active_job(CONTROLLED_WORKER_NAME),
+    }
+
+
+@app.get("/api/worker/control/status")
+def api_worker_control_status() -> dict[str, Any]:
+    return _public_worker_control_state()
+
+
+@app.post("/api/worker/control/commands")
+def api_worker_control_command(
+    payload: WorkerControlCommandRequest,
+    request: Request,
+) -> dict[str, Any]:
+    _validate_worker_control_origin(request)
+    try:
+        return create_worker_command(CONTROLLED_WORKER_NAME, payload.action)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/worker/control/commands/{command_id}/cancel")
+def api_worker_control_cancel(command_id: int, request: Request) -> dict[str, Any]:
+    _validate_worker_control_origin(request)
+    try:
+        return cancel_worker_command(CONTROLLED_WORKER_NAME, command_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/worker/controller/command")
+def api_worker_controller_command(x_worker_token: str = Header(default="")) -> dict[str, Any]:
+    validate_worker_token(x_worker_token)
+    get_worker_poll_control(CONTROLLED_WORKER_NAME)
+    control = get_worker_control(CONTROLLED_WORKER_NAME)
+    command = control if control["command_state"] == "pending_controller" else None
+    return {"command": command}
+
+
+@app.post("/api/worker/controller/heartbeat")
+def api_worker_controller_heartbeat(
+    payload: WorkerControllerHeartbeatRequest,
+    x_worker_token: str = Header(default=""),
+) -> dict[str, Any]:
+    validate_worker_token(x_worker_token)
+    try:
+        record_controller_heartbeat(
+            CONTROLLED_WORKER_NAME,
+            payload.controller_name,
+            payload.worker_pid,
+            payload.worker_running,
+        )
+        return _public_worker_control_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/worker/controller/commands/{command_id}/claim")
+def api_worker_controller_claim(
+    command_id: int,
+    x_worker_token: str = Header(default=""),
+) -> dict[str, Any]:
+    validate_worker_token(x_worker_token)
+    try:
+        return claim_worker_command(CONTROLLED_WORKER_NAME, command_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/worker/controller/commands/{command_id}/result")
+def api_worker_controller_result(
+    command_id: int,
+    payload: WorkerControllerResultRequest,
+    x_worker_token: str = Header(default=""),
+) -> dict[str, Any]:
+    validate_worker_token(x_worker_token)
+    try:
+        return complete_worker_command(
+            CONTROLLED_WORKER_NAME,
+            command_id,
+            payload.outcome,
+            _safe_worker_control_message(payload.message),
+        )
+    except (ValueError, RuntimeError) as exc:
+        status_code = 422 if isinstance(exc, ValueError) else 409
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
 
 @app.get("/api/processes")
@@ -4077,7 +4347,8 @@ def api_worker_claim_next_job(
     validate_worker_token(x_worker_token)
     last_worker_ping = time.time()
     job = claim_next_job(worker_name=worker_name)
-    return {"job": job}
+    control = get_worker_poll_control(worker_name)
+    return {"job": job, "control": control}
 
 @app.get("/api/jobs/next")
 def api_claim_next_job(
@@ -4088,7 +4359,8 @@ def api_claim_next_job(
     validate_worker_token(x_worker_token)
     last_worker_ping = time.time()
     job = claim_next_job(worker_name=worker_name)
-    return {"job": job}
+    control = get_worker_poll_control(worker_name)
+    return {"job": job, "control": control}
 
 
 @app.post("/api/worker/jobs/reap-orphans")

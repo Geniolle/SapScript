@@ -297,6 +297,24 @@ def lookup_hr_by_name_rfc(name: str) -> dict[str, Any]:
     return _run_bridge_cli("sap_rfc.hr_lookup_cli", args)
 
 
+def validate_otpm_excel_rfc(file_path: str, environment: str = "DEV") -> dict[str, Any]:
+    """Bridge de leitura (read-only) para `sap_rfc.otpm_service.validate_otpm_excel_via_rfc`.
+
+    Corre no subprocesso `.venv-rfc` (o worker não tem pyrfc). Nunca escreve em SAP.
+    """
+    args = ["--file-path", str(file_path or ""), "--environment", str(environment or "DEV").strip().upper()]
+    return _run_bridge_cli("sap_rfc.otpm_validate_cli", args, timeout=300)
+
+
+def validate_ob74_excel_rfc(file_path: str, environment: str = "DEV") -> dict[str, Any]:
+    """Bridge de leitura (read-only) para `sap_rfc.ob74_validation_service.validate_ob74_excel_via_rfc`.
+
+    Corre no subprocesso `.venv-rfc` (o worker não tem pyrfc). Nunca escreve em SAP.
+    """
+    args = ["--file-path", str(file_path or ""), "--environment", str(environment or "DEV").strip().upper()]
+    return _run_bridge_cli("sap_rfc.ob74_validate_cli", args, timeout=180)
+
+
 def search_transport_requests_rfc(environment: str) -> dict[str, Any]:
     """Bridge de leitura para `sap_rfc.pfcg_transport_service.search_open_transport_requests`.
 

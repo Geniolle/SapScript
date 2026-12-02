@@ -132,8 +132,7 @@
     const JIRA_POLL_SECONDS = (window.__COCKPIT__ && window.__COCKPIT__.pollSeconds) || 60;
     const FI_DEFAULTS = (window.__COCKPIT__ && window.__COCKPIT__.fiDefaults) || {};
     let allJobs = [];
-    let isConnectingWorker = false;
-    let connectingTimeout = null;
+    let workerControlState = null;
 
     // --- Sidebar: Toggle Collapse ---
     const STORAGE_KEY_SIDEBAR_COLLAPSED = 'sap_script_sidebar_collapsed';
@@ -439,35 +438,143 @@
     btnCloseKpiModal.onclick = () => modalKpi.classList.remove('active');
     btnCloseKpiAction.onclick = () => modalKpi.classList.remove('active');
 
-    // Ligar Worker click listener
-    const btnStartWorker = document.getElementById('start-worker-btn');
-    if (btnStartWorker) {
-        btnStartWorker.addEventListener('click', () => {
-            // 1. Atualizar o estado e a UI primeiro
-            isConnectingWorker = true;
-            btnStartWorker.disabled = true;
-            btnStartWorker.innerHTML = '<span class="server-icon">⏳</span><span>A ligar...</span>';
-            btnStartWorker.style.opacity = '0.7';
-            
-            const ind = document.getElementById('worker-status-indicator');
-            const txt = document.getElementById('worker-status-text');
-            if (ind) ind.style.background = '#f59e0b'; // Amber/orange
-            if (txt) txt.innerHTML = '⏳ A aguardar ligação...';
+    const workerControlTrigger = document.getElementById('worker-control-trigger');
+    const workerControlMenu = document.getElementById('worker-control-menu');
 
-            if (connectingTimeout) clearTimeout(connectingTimeout);
-            connectingTimeout = setTimeout(() => {
-                if (isConnectingWorker) {
-                    isConnectingWorker = false;
-                    loadJobs();
-                }
-            }, 30000);
+    function openWorkerControlMenu() {
+        if (!workerControlMenu || !workerControlTrigger) return;
+        workerControlMenu.hidden = false;
+        workerControlTrigger.setAttribute('aria-expanded', 'true');
+        const firstEnabled = workerControlMenu.querySelector('button:not(:disabled):not([hidden])');
+        if (firstEnabled) firstEnabled.focus();
+    }
 
-            // 2. Disparar o protocolo customizado após a atualização do DOM
-            setTimeout(() => {
-                window.location.href = 'sap-worker://start';
-            }, 150);
+    function closeWorkerControlMenu() {
+        if (!workerControlMenu || !workerControlTrigger) return;
+        workerControlMenu.hidden = true;
+        workerControlTrigger.setAttribute('aria-expanded', 'false');
+    }
+
+    function workerControlErrorMessage(data, fallback) {
+        return data && data.detail ? String(data.detail) : fallback;
+    }
+
+    async function submitWorkerControlAction(action) {
+        if (!['start', 'stop', 'restart'].includes(action)) return;
+        const labels = { start: 'ligar', stop: 'desligar', restart: 'reiniciar' };
+        if (!confirm(`Confirma que pretende ${labels[action]} o worker?`)) return;
+        closeWorkerControlMenu();
+        const feedback = document.getElementById('worker-control-feedback');
+        if (feedback) feedback.textContent = 'A registar ação...';
+        try {
+            const response = await fetch('/api/worker/control/commands', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({ action })
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(workerControlErrorMessage(data, `Erro HTTP ${response.status}`));
+            workerControlState = data;
+            await loadJobs();
+        } catch (error) {
+            if (feedback) feedback.textContent = `Erro no controlo: ${error.message}`;
+        }
+    }
+
+    async function cancelPendingWorkerControl(commandId) {
+        if (!Number.isInteger(Number(commandId))) return;
+        closeWorkerControlMenu();
+        const feedback = document.getElementById('worker-control-feedback');
+        try {
+            const response = await fetch(`/api/worker/control/commands/${encodeURIComponent(commandId)}/cancel`, {
+                method: 'POST',
+                headers: { 'Accept': 'application/json' }
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(workerControlErrorMessage(data, `Erro HTTP ${response.status}`));
+            workerControlState = data;
+            if (feedback) feedback.textContent = 'Ação pendente cancelada.';
+            await loadJobs();
+        } catch (error) {
+            if (feedback) feedback.textContent = `Erro no controlo: ${error.message}`;
+        }
+    }
+
+    function renderWorkerControl(state) {
+        workerControlState = state || {};
+        const ind = document.getElementById('worker-status-indicator');
+        const txt = document.getElementById('worker-status-text');
+        const feedback = document.getElementById('worker-control-feedback');
+        const start = document.getElementById('worker-control-start');
+        const stop = document.getElementById('worker-control-stop');
+        const restart = document.getElementById('worker-control-restart');
+        const cancel = document.getElementById('worker-control-cancel');
+        if (!ind || !txt) return;
+
+        const active = ['waiting_for_job', 'pending_controller', 'executing', 'reconciling'].includes(state.command_state);
+        let label = state.worker_online ? 'Online' : 'Offline';
+        let color = state.worker_online ? 'var(--success)' : 'var(--danger)';
+        let detail = '';
+        if (!state.controller_online) {
+            label = 'Controlador indisponível';
+            color = '#f59e0b';
+        } else if (state.command_state === 'waiting_for_job') {
+            label = state.action === 'restart' ? 'A reiniciar após o job' : 'A desligar após o job';
+            color = '#f59e0b';
+            detail = 'Existe um job em execução. O worker não aceitará novos jobs. A ação será concluída quando o job atual terminar.';
+        } else if (state.command_state === 'pending_controller' || state.command_state === 'executing') {
+            const labels = { start: 'A ligar', stop: 'A desligar', restart: 'A reiniciar' };
+            label = labels[state.action] || 'A processar';
+            color = '#f59e0b';
+        } else if (state.command_state === 'reconciling') {
+            label = 'A aguardar reconciliação';
+            color = '#f59e0b';
+            detail = state.message || 'O estado do job precisa de confirmação antes da ação.';
+        } else if (state.command_state === 'failed') {
+            label = 'Erro no controlo';
+            color = 'var(--danger)';
+            detail = state.message || 'A ação não foi concluída.';
+        } else if (state.active_job) {
+            label = 'Job em execução';
+        }
+
+        ind.style.background = color;
+        txt.textContent = label;
+        if (feedback) feedback.textContent = detail;
+        if (start) start.disabled = !state.controller_online || state.worker_online || active;
+        if (stop) stop.disabled = !state.controller_online || !state.worker_online || active;
+        if (restart) restart.disabled = !state.controller_online || !state.worker_online || active;
+        if (cancel) {
+            cancel.hidden = state.command_state !== 'waiting_for_job';
+            cancel.disabled = state.command_state !== 'waiting_for_job';
+        }
+    }
+
+    if (workerControlTrigger) {
+        workerControlTrigger.addEventListener('click', () => {
+            if (workerControlMenu && workerControlMenu.hidden) openWorkerControlMenu();
+            else closeWorkerControlMenu();
         });
     }
+    if (workerControlMenu) {
+        workerControlMenu.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-worker-action]');
+            if (!button || button.disabled) return;
+            const action = button.dataset.workerAction;
+            if (action === 'cancel') cancelPendingWorkerControl(workerControlState && workerControlState.command_id);
+            else submitWorkerControlAction(action);
+        });
+    }
+    document.addEventListener('click', (event) => {
+        const root = document.getElementById('worker-control');
+        if (root && !root.contains(event.target)) closeWorkerControlMenu();
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && workerControlMenu && !workerControlMenu.hidden) {
+            closeWorkerControlMenu();
+            if (workerControlTrigger) workerControlTrigger.focus();
+        }
+    });
 
     // Formulário
     const form = document.getElementById('job-form');
@@ -747,7 +854,7 @@
         const fetchOptions = { cache: 'no-store' };
         const [jobsRes, statusRes] = await Promise.all([
           fetch('/api/jobs?limit=50', fetchOptions),
-          fetch('/api/worker/status', fetchOptions)
+          fetch('/api/worker/control/status', fetchOptions)
         ]);
 
         if (jobsRes.ok) {
@@ -759,36 +866,7 @@
 
         if (statusRes.ok) {
           const sData = await statusRes.json();
-          const ind = document.getElementById('worker-status-indicator');
-          const txt = document.getElementById('worker-status-text');
-          const btn = document.getElementById('start-worker-btn');
-          
-          if (sData.status === 'online') {
-            isConnectingWorker = false;
-            if (connectingTimeout) {
-                clearTimeout(connectingTimeout);
-                connectingTimeout = null;
-            }
-            ind.style.background = 'var(--success)';
-            txt.textContent = 'Online';
-            if (btn) {
-              btn.style.display = 'none';
-              btn.disabled = false;
-              btn.innerHTML = '<span class="server-icon">🖥️</span><span>Ligar Worker</span>';
-              btn.style.opacity = '1';
-            }
-          } else {
-            if (!isConnectingWorker) {
-              ind.style.background = 'var(--danger)';
-              txt.textContent = 'Offline';
-              if (btn) {
-                btn.style.display = 'flex';
-                btn.disabled = false;
-                btn.innerHTML = '<span class="server-icon">🖥️</span><span>Ligar Worker</span>';
-                btn.style.opacity = '1';
-              }
-            }
-          }
+          renderWorkerControl(sData);
         }
       } catch(e) {}
     }

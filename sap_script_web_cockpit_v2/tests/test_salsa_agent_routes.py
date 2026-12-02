@@ -173,6 +173,37 @@ class SalsaAgentRoutesTest(unittest.TestCase):
         _, result_attrs = parser.elements["salsa-modal-hr-result"]
         self.assertEqual(result_attrs["aria-live"], "polite")
 
+    def test_worker_control_menu_contract(self) -> None:
+        cockpit_dir = Path(__file__).resolve().parents[1]
+        parser = _ElementIdParser()
+        parser.feed((cockpit_dir / "web_api" / "templates" / "index.html").read_text(encoding="utf-8"))
+
+        trigger_tag, trigger = parser.elements["worker-control-trigger"]
+        self.assertEqual(trigger_tag, "button")
+        self.assertEqual(trigger["aria-haspopup"], "menu")
+        self.assertEqual(trigger["aria-controls"], "worker-control-menu")
+        self.assertEqual(trigger["aria-expanded"], "false")
+
+        _, menu = parser.elements["worker-control-menu"]
+        self.assertEqual(menu["role"], "menu")
+        for action in ("start", "stop", "restart", "cancel"):
+            tag, attrs = parser.elements[f"worker-control-{action}"]
+            self.assertEqual(tag, "button")
+            self.assertEqual(attrs["data-worker-action"], action)
+
+        _, feedback = parser.elements["worker-control-feedback"]
+        self.assertEqual(feedback["aria-live"], "polite")
+
+        source = (cockpit_dir / "web_api" / "static" / "js" / "cockpit.core.js").read_text(encoding="utf-8")
+        for function_name in (
+            "openWorkerControlMenu",
+            "closeWorkerControlMenu",
+            "submitWorkerControlAction",
+            "cancelPendingWorkerControl",
+        ):
+            self.assertIn(f"function {function_name}", source)
+        self.assertNotIn("sap-worker://start", source)
+
     def test_salsa_diagnostic_grid_user_card_spans_first_row(self) -> None:
         parser = _ElementIdParser()
         parser.feed((Path(__file__).resolve().parents[1] / "web_api" / "templates" / "index.html").read_text(encoding="utf-8"))
@@ -197,6 +228,31 @@ class SalsaAgentRoutesTest(unittest.TestCase):
         js = (Path(__file__).resolve().parents[1] / "web_api" / "static" / "js" / "cockpit.agent.js").read_text(encoding="utf-8")
         for label in ["'Nome completo'", "'E-mail'", "'Utilizador SAP'", "'Cargo'", "'Departamento'"]:
             self.assertIn(label, js)
+
+    def test_salsa_attachment_card_is_visible_for_tickets_with_attachments(self) -> None:
+        js = (Path(__file__).resolve().parents[1] / "web_api" / "static" / "js" / "cockpit.agent.js").read_text(encoding="utf-8")
+        start = js.index("function renderSalsaAttachmentCard(analysis)")
+        end = js.index("async function refreshSalsaTicketAttachments", start)
+        block = js[start:end]
+        self.assertIn("if (files.length === 0)", block)
+        self.assertIn("const hiddenColumns = ['STATUS', 'MSG', 'ORIGINAL_SHEET', '_ORIGINAL_SHEET_'];", block)
+
+    def test_salsa_cadeia_modal_validates_and_renders_attachment_tpama_t028p_evidence(self) -> None:
+        js = (Path(__file__).resolve().parents[1] / "web_api" / "static" / "js" / "cockpit.agent.js").read_text(encoding="utf-8")
+        self.assertIn("function renderSalsaCadeiaValidationEvidence", js)
+        self.assertIn("async function validateSalsaCadeiaEvidence", js)
+        self.assertIn("Anexo XLSX identificado", js)
+        self.assertIn("Cadeia existente na TPAMA", js)
+        self.assertIn("Atribuição existente na T028P", js)
+        self.assertIn("Cadeia não existente na TPAMA", js)
+        self.assertIn("Atribuição não existente na T028P", js)
+        self.assertIn("Não foi possível validar no SAP", js)
+        self.assertIn("result.ok === false && chains.length === 0", js)
+        self.assertIn("await validateSalsaCadeiaEvidence(ticketKey, summary);", js)
+        self.assertIn("A ler o anexo do ticket...", js)
+        self.assertIn("A validar TPAMA e T028P no SAP...", js)
+        self.assertIn("Validação concluída.", js)
+        self.assertIn("Validação não concluída:", js)
 
     def test_salsa_classification_is_select_with_operation_options(self) -> None:
         html = (Path(__file__).resolve().parents[1] / "web_api" / "templates" / "index.html").read_text(encoding="utf-8")
@@ -328,7 +384,9 @@ class SalsaAgentRoutesTest(unittest.TestCase):
         js = (Path(__file__).resolve().parents[1] / "web_api" / "static" / "js" / "cockpit.agent.js").read_text(encoding="utf-8")
         self.assertIn("applySalsaReadOnlyForClassification", js)
         self.assertIn("'RESET_PASSWORD'", js)
-        self.assertIn('onchange="applySalsaReadOnlyForClassification(this.value)"', html)
+        self.assertIn('onchange="handleSalsaClassificationChange(this.value)"', html)
+        self.assertIn('value="COMPENSACAO_CONTAS_OB74"', html)
+        self.assertIn("isSalsaClassificationValidForProcess", js)
         # Reset: ativa com RH preenchido, utilizador SAP validado e pelo menos um ambiente; usa o job de alteração de password.
         self.assertIn("resetSalsaPasswordFromTicket", js)
         self.assertIn("/api/salsa-it-agent/user/password/change", js)
@@ -946,6 +1004,19 @@ class SalsaAgentRoutesTest(unittest.TestCase):
         got_confirm = _body(main.api_salsa_it_otpm_confirm_job(confirm["job_id"]))
         self.assertEqual(got_confirm["state"], "succeeded")
         self.assertTrue(got_confirm["result"]["ok"])
+
+    def test_otpm_creation_continues_without_confirmation_popup(self) -> None:
+        js = (
+            Path(__file__).resolve().parents[1]
+            / "web_api"
+            / "static"
+            / "js"
+            / "cockpit.agent.js"
+        ).read_text(encoding="utf-8")
+
+        self.assertNotIn("salsaAsyncConfirm", js)
+        self.assertIn("cadeia_auto_confirmed", js)
+        self.assertIn("A executar criação no SAP (DEV)...", js)
 
 
 def tearDownModule() -> None:

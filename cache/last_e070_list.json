@@ -2,38 +2,33 @@
   "meta": {
     "system": "S4D",
     "user": "CSILVA",
-    "generated_at": "2026-10-21 11:40:57"
+    "generated_at": "2026-11-30 12:19:49"
   },
   "items": [
     {
       "idx": 1,
-      "TRKORR": "S4DK952206",
-      "AS4TEXT": "IZ-53180 Criação de tipo de movimento no TRM"
-    },
-    {
-      "idx": 2,
       "TRKORR": "S4DK953052",
       "AS4TEXT": "MID"
     },
     {
+      "idx": 2,
+      "TRKORR": "S4DK954011",
+      "AS4TEXT": "Customizing do Financial Closing Cockpit"
+    },
+    {
       "idx": 3,
-      "TRKORR": "S4DK952991",
-      "AS4TEXT": "Cadeia de pesquisa eliminar"
+      "TRKORR": "S4DK954014",
+      "AS4TEXT": "Novo formato SEPA Débito Direto_v1"
     },
     {
       "idx": 4,
-      "TRKORR": "S4DK953729",
-      "AS4TEXT": "OBYC - Nova regra de modificação GBB>ZAX>1000"
+      "TRKORR": "S4DK954017",
+      "AS4TEXT": "Novo Formato v8 SEPA DD_v1"
     },
     {
       "idx": 5,
-      "TRKORR": "S4DK953899",
-      "AS4TEXT": "IZ-59608 - Cadeias de pesquisa"
-    },
-    {
-      "idx": 6,
-      "TRKORR": "S4DK953901",
-      "AS4TEXT": "Ajuste ao formato XML_CT_V9 SEPA campo PmtInfId"
+      "TRKORR": "S4DK954056",
+      "AS4TEXT": "IZ-60476 - Cadeias de Pesquisa"
     }
   ]
 }

@@ -13,8 +13,19 @@
 - **Componentes Centrais de Runtime:**
   - **Frontend UI:** `web_api/templates/index.html`, `web_api/static/js/cockpit.core.js`, `web_api/static/js/cockpit.agent.js`, `web_api/static/styles.css`, `web_api/static/favicon.ico`, `web_api/static/favicon-*.png`, `web_api/static/apple-touch-icon.png`, `web_api/static/site.webmanifest`
   - **API Backend (FastAPI):** `web_api/main.py` (rotas de API e `/favicon.ico`), `web_api/common.py`, `web_api/pfcg_common.py`, `web_api/user_create_common.py`, `web_api/store.py` (Base SQLite `db.sqlite3`)
-  - **Worker (Execução SAP Windows):** `worker/worker.py`, `worker/sap_tasks.py` (despacho por dicionário `TASK_HANDLERS`), `worker/start_worker_auto.ps1`
-  - **Rede de Segurança & Testes:** `tests/run_all.py`, `tests/js_smoke.py`, `tests/test_salsa_agent_routes.py`, `tests/test_worker_dispatch.py`, `tests/test_worker_reap.py`
+  - **Worker (Execução SAP Windows):** `worker/worker.py`, `worker/sap_tasks.py` (despacho por dicionário `TASK_HANDLERS`), `worker/start_worker_auto.ps1`, `worker/worker_controller_helpers.ps1`
+  - **Rede de Segurança & Testes:** `tests/run_all.py`, `tests/js_smoke.py`, `tests/test_salsa_agent_routes.py`, `tests/test_worker_dispatch.py`, `tests/test_worker_reap.py`, `tests/test_worker_control_store.py`, `tests/test_worker_control_routes.py`, `tests/test_worker_graceful_control.py`, `tests/test_worker_controller.ps1`
+
+### Controlo do Worker pelo Rodapé
+
+- **Frontend:** `web_api/templates/index.html` (`worker-control-trigger`, menu `Ligar` / `Desligar` / `Reiniciar` / `Cancelar ação pendente`), `web_api/static/js/cockpit.core.js` (`openWorkerControlMenu`, `closeWorkerControlMenu`, `submitWorkerControlAction`, `cancelPendingWorkerControl`, `renderWorkerControl`), `web_api/static/styles.css`.
+- **API pública:** `GET /api/worker/control/status`, `POST /api/worker/control/commands`, `POST /api/worker/control/commands/{command_id}/cancel` em `web_api/main.py`.
+- **API do controlador:** `GET /api/worker/controller/command`, heartbeat, claim e resultado autenticados por `WORKER_TOKEN`; o token nunca chega ao browser.
+- **Persistência:** `web_api/store.py`, tabela `worker_control`, transições por `command_id` e bloqueio atómico de novos claims durante drenagem.
+- **Worker:** `worker/worker.py` recebe `control.shutdown_requested` no polling e termina voluntariamente somente quando não existe job ativo.
+- **Supervisor Windows:** `worker/start_worker_auto.ps1` mantém apenas ligações de saída, controla o filho validado e não abre portas; `worker/worker_controller_helpers.ps1` contém decisões puras e validação de PID.
+- **Segurança operacional:** `stop` / `restart` aguardam o job atual; cancelamento só é permitido em `waiting_for_job`; nenhum timeout interrompe job SAP ativo ou não reconciliado.
+- **Testes:** `tests/test_worker_control_store.py`, `tests/test_worker_control_routes.py`, `tests/test_worker_graceful_control.py`, `tests/test_worker_controller.ps1`, contrato HTML em `tests/test_salsa_agent_routes.py` e `tests/js_smoke.py`.
 
 ### 1. Configurações
 

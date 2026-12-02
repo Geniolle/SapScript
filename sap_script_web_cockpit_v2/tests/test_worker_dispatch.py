@@ -77,6 +77,7 @@ EXPECTED_TASKS = {
     "zterm_interval_analysis",
     "zterm_copy_gui",
     "otpm_excel_validate",
+    "ob74_excel_validate",
     "otpm_dry_run",
     "otpm_execute",
     "sap_cockpit",

@@ -529,6 +529,7 @@ class TestSalsaPersistenceAndOrchestrator(unittest.TestCase):
             "project": "IZ",
             "assignee": "Clayton Lopes",
             "process": "CA Acessos",
+            "supplier": "Evolutive",
             "status": "In Review",
         }
         ok, reason = orch.check_eligibility(t_ok)
@@ -541,10 +542,21 @@ class TestSalsaPersistenceAndOrchestrator(unittest.TestCase):
         self.assertIn("Responsável", reason)
 
         # Wrong category
-        t_bad_cat = dict(t_ok, process="FI Outros")
+        t_bad_cat = dict(t_ok, process="MM Pedidos de Compra")
         ok, reason = orch.check_eligibility(t_bad_cat)
         self.assertFalse(ok)
         self.assertIn("Processo", reason)
+
+        # Wrong or missing supplier
+        t_bad_supplier = dict(t_ok, supplier="Tlantic")
+        ok, reason = orch.check_eligibility(t_bad_supplier)
+        self.assertFalse(ok)
+        self.assertIn("Supplier", reason)
+
+        t_empty_supplier = dict(t_ok, supplier="")
+        ok, reason = orch.check_eligibility(t_empty_supplier)
+        self.assertFalse(ok)
+        self.assertIn("Supplier", reason)
 
         # Closed status
         t_closed = dict(t_ok, status="Done")
@@ -618,6 +630,194 @@ class TestSecurityGuards(unittest.TestCase):
         mock_put.assert_not_called()
         mock_del.assert_not_called()
 
+
+class TestFiOutrosProcess(unittest.TestCase):
+    """Tests for FI Outros eligibility, manual classification and Jira list join."""
+
+    def setUp(self):
+        self.temp_db_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_db_dir.name) / "test_fi_outros.sqlite3"
+        self.patch_data = patch("web_api.store.DATA_DIR", Path(self.temp_db_dir.name))
+        self.patch_db = patch("web_api.store.DB_PATH", self.db_path)
+        self.patch_data.start()
+        self.patch_db.start()
+
+        from web_api.store import init_db
+        init_db()
+
+    def tearDown(self):
+        self.patch_data.stop()
+        self.patch_db.stop()
+        self.temp_db_dir.cleanup()
+
+    def test_fi_outros_eligibility_and_default_sem_contexto(self):
+        """FI Outros is eligible and starts as SEM_CONTEXTO for manual classification."""
+        orch = SalsaAgentOrchestrator()
+        ok, _ = orch.check_eligibility({
+            "key": "IZ-61001",
+            "project": "IZ",
+            "assignee": "Clayton Lopes",
+            "process": "FI Outros",
+            "supplier": "Evolutive",
+            "status": "In Review",
+        })
+        self.assertTrue(ok)
+
+        with patch("salsa_agent.orchestrator.fetch_ticket_details") as mock_details:
+            mock_details.return_value = {
+                "summary": "Alteração de regra OB74 e F110",
+                "description": "Necessário criar regra de compensação de contas na OB74.",
+                "categoria_sap": "FI Outros",
+                "status": "In Review",
+                "reporter": "Ana Silva",
+                "comments": [],
+            }
+            res = orch.analyze_ticket_by_key("IZ-61001", force_reanalyze=True)
+            self.assertEqual(res.classification, ClassificationCode.SEM_CONTEXTO)
+            self.assertEqual(res.status, AnalysisStatus.REVISION_REQUIRED)
+            self.assertTrue(res.requires_human_review)
+
+    def test_update_classification_and_list_jira_tickets_join(self):
+        """Manual classification COMPENSACAO_CONTAS_OB74 persists and is returned in list_jira_tickets."""
+        from web_api.store import (
+            list_jira_tickets,
+            save_jira_tickets_to_db,
+            save_salsa_ticket_analysis,
+            update_salsa_ticket_classification,
+        )
+
+        save_jira_tickets_to_db([{
+            "key": "IZ-61002",
+            "summary": "Compensação OB74",
+            "status": "In Review",
+            "assignee": "Clayton Lopes",
+            "created_at": "2026-04-01",
+            "updated_at": "2026-04-02",
+            "priority": "Medium",
+            "ticket_type": "Service Request",
+            "creator": "Ana Silva",
+            "project": "IZ",
+            "team": "Core Systems",
+            "stream": "",
+            "process": "FI Outros",
+        }])
+        save_salsa_ticket_analysis({
+            "ticket_key": "IZ-61002",
+            "classification": "SEM_CONTEXTO",
+            "level": "LEVEL_1",
+            "status": "REVISION_REQUIRED",
+            "intent": "Compensação OB74",
+            "justification": "Processo FI Outros: classificação deve ser atribuída manualmente.",
+            "content_hash": "hash_fi_outros_1",
+            "extracted_data": {},
+            "missing_info": ["Classificação manual do pedido FI Outros"],
+            "suggested_next_action": "Selecionar manualmente",
+            "requires_human_review": True,
+            "confidence": 0.4,
+            "rules_version": "1.1.0",
+        })
+
+        updated = update_salsa_ticket_classification("IZ-61002", "COMPENSACAO_CONTAS_OB74")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["classification"], "COMPENSACAO_CONTAS_OB74")
+        self.assertEqual(updated["status"], "LEVEL_1_COMPLETED")
+        self.assertFalse(updated["requires_human_review"])
+        self.assertNotIn("Classificação manual do pedido FI Outros", updated["missing_info"])
+
+        tickets = list_jira_tickets(limit=10, exclude_closed=True)
+        matched = [t for t in tickets if t["key"] == "IZ-61002"]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["salsa_classification"], "COMPENSACAO_CONTAS_OB74")
+
+    def test_update_attachment_summary_adds_evidence_and_preserves_classification(self):
+        """Attachment summary persists content and adds evidence without overwriting manual classification."""
+        from web_api.store import (
+            save_salsa_ticket_analysis,
+            update_salsa_ticket_attachment_summary,
+        )
+
+        save_salsa_ticket_analysis({
+            "ticket_key": "IZ-61003",
+            "classification": "COMPENSACAO_CONTAS_OB74",
+            "level": "LEVEL_1",
+            "status": "LEVEL_1_COMPLETED",
+            "intent": "Regras OB74",
+            "justification": "Classificação manual",
+            "content_hash": "hash_fi_att_1",
+            "evidences": [],
+            "extracted_data": {},
+            "missing_info": [],
+            "suggested_next_action": "",
+            "requires_human_review": False,
+            "confidence": 1.0,
+            "rules_version": "1.1.0",
+        })
+
+        summary = {
+            "ticket_key": "IZ-61003",
+            "folder": "C:\\Temp\\IZ-61003",
+            "files": [
+                {
+                    "file": "OB74_regras.xlsx",
+                    "sheet": "Folha1",
+                    "header": ["PLANO", "CONTA"],
+                    "rules": 2,
+                    "distinct": {},
+                    "rows": [{"PLANO": "SALS", "CONTA": "111100"}],
+                }
+            ],
+        }
+        updated = update_salsa_ticket_attachment_summary("IZ-61003", summary)
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["classification"], "COMPENSACAO_CONTAS_OB74")
+        self.assertIn("Anexo XLSX identificado: OB74_regras.xlsx (folha Folha1)", updated["evidences"])
+        self.assertEqual(updated["extracted_data"]["attachment_summary"]["files"][0]["file"], "OB74_regras.xlsx")
+
+    def test_ob74_compare_rows_classifies_criar_modificar_sem_alteracao(self):
+        """OB74 comparison accurately classifies CRIAR, MODIFICAR and SEM_ALTERACAO against TF123."""
+        import sys
+        sap_root = str(Path(__file__).resolve().parents[2])
+        if sap_root not in sys.path:
+            sys.path.insert(0, sap_root)
+        from sap_rfc.ob74_validation_service import compare_ob74_rows
+
+        excel_rows = [
+            {
+                "line": 2, "ktopl": "1000", "koart": "S",
+                "kont1_raw": "22520000", "kont2_raw": "22520000",
+                "kont1": "0022520000", "kont2": "0022520000",
+                "criteria": ["VBUND", "ZUONR", "EBELN", "", ""],
+            },
+            {
+                "line": 3, "ktopl": "1000", "koart": "S",
+                "kont1_raw": "27121000", "kont2_raw": "27123000",
+                "kont1": "0027121000", "kont2": "0027123000",
+                "criteria": ["HKONT", "EBELN", "EBELP", "", ""],
+            },
+            {
+                "line": 4, "ktopl": "1000", "koart": "S",
+                "kont1_raw": "99999999", "kont2_raw": "99999999",
+                "kont1": "0099999999", "kont2": "0099999999",
+                "criteria": ["HKONT", "", "", "", ""],
+            },
+        ]
+        sap_rows = [
+            {
+                "KTOPL": "1000", "KOART": "S", "KONT1": "0022520000", "KONT2": "0022520000",
+                "BEDG1": "VBUND", "BEDG2": "ZUONR", "BEDG3": "EBELN", "BEDG4": "EBELP", "BEDG5": "",
+            },
+            {
+                "KTOPL": "1000", "KOART": "S", "KONT1": "0027121000", "KONT2": "0027123000",
+                "BEDG1": "HKONT", "BEDG2": "EBELN", "BEDG3": "EBELP", "BEDG4": "", "BEDG5": "",
+            },
+        ]
+
+        res = compare_ob74_rows(excel_rows, sap_rows)
+        self.assertEqual(res["summary"], {"criar": 1, "modificar": 1, "sem_alteracao": 1})
+        self.assertEqual(res["rows"][0]["action"], "MODIFICAR")
+        self.assertEqual(res["rows"][0]["differences"], [{"field": "BEDG4", "sap_value": "EBELP", "excel_value": ""}])
+        self.assertEqual(res["rows"][1]["action"], "SEM_ALTERACAO")
+        self.assertEqual(res["rows"][2]["action"], "CRIAR")
 
 
 if __name__ == "__main__":

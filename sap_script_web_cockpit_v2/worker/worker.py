@@ -163,7 +163,7 @@ def reap_orphan_jobs() -> None:
         print(f"[reap] Nao foi possivel limpar jobs orfaos: {exc}")
 
 
-def claim_next_job() -> dict[str, Any] | None:
+def claim_next_job_response() -> tuple[dict[str, Any] | None, dict[str, Any]]:
     response = _REQUEST_SESSION.get(
         f"{API_BASE_URL}/api/worker/jobs/next",
         params={"worker_name": WORKER_NAME},
@@ -171,7 +171,13 @@ def claim_next_job() -> dict[str, Any] | None:
         timeout=(API_CONNECT_TIMEOUT, API_READ_TIMEOUT),
     )
     response.raise_for_status()
-    return response.json().get("job")
+    payload = response.json()
+    return payload.get("job"), payload.get("control") or {"shutdown_requested": False}
+
+
+def claim_next_job() -> dict[str, Any] | None:
+    job, _control = claim_next_job_response()
+    return job
 
 
 def complete_job(job_id: str, state: str, status: str, log: str) -> None:
@@ -208,10 +214,16 @@ def main() -> None:
     while True:
         try:
             _touch_worker_heartbeat()
-            job = claim_next_job()
+            job, control = claim_next_job_response()
             if job:
                 print(f"A executar job {job['id']} ({job['task']})")
                 process_job(job)
+            elif control.get("shutdown_requested"):
+                print(
+                    "[WORKER CONTROL] Saída segura pedida "
+                    f"(comando {control.get('command_id')}, ação {control.get('action')})."
+                )
+                break
             else:
                 time.sleep(JOB_POLL_INTERVAL_SECONDS)
         except KeyboardInterrupt:

@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=20261016">
   <link rel="manifest" href="/static/site.webmanifest?v=20261016">
   <meta name="theme-color" content="#0b0f1a">
-  <link rel="stylesheet" href="/static/styles.css?v=10">
+  <link rel="stylesheet" href="/static/styles.css?v=11">
   <style>
     /* Campos clicáveis: mão (pointer). Desativados ficam com cursor normal. */
     select:not(:disabled),
@@ -1101,19 +1101,24 @@
           <span class="nav-item-text">Definições</span>
         </a>
       </nav>
-      <div class="sidebar-footer">
-        <div class="sidebar-footer-header">
-          <span class="sidebar-footer-label">Ambiente Atual</span>
-          <span id="worker-status-indicator" class="status-dot"></span>
-        </div>
-        <div class="sidebar-footer-status">
-          <strong id="env-display" class="sidebar-footer-env">---</strong>
-          <span class="sidebar-footer-state-text" id="worker-status-text">A verificar...</span>
-        </div>
-        <button type="button" id="start-worker-btn" class="btn-start-worker-sidebar" style="display: none;">
-          <span class="server-icon">🖥️</span>
-          <span>Ligar Worker</span>
+      <div class="sidebar-footer" id="worker-control">
+        <button type="button" id="worker-control-trigger" class="worker-control-trigger" aria-haspopup="menu" aria-controls="worker-control-menu" aria-expanded="false">
+          <span class="sidebar-footer-header">
+            <span class="sidebar-footer-label">Ambiente Atual</span>
+            <span id="worker-status-indicator" class="status-dot"></span>
+          </span>
+          <span class="sidebar-footer-status">
+            <strong id="env-display" class="sidebar-footer-env">---</strong>
+            <span class="sidebar-footer-state-text" id="worker-status-text">A verificar...</span>
+          </span>
         </button>
+        <div id="worker-control-menu" class="worker-control-menu" role="menu" hidden>
+          <button type="button" id="worker-control-start" role="menuitem" data-worker-action="start">Ligar</button>
+          <button type="button" id="worker-control-stop" role="menuitem" data-worker-action="stop">Desligar</button>
+          <button type="button" id="worker-control-restart" role="menuitem" data-worker-action="restart">Reiniciar</button>
+          <button type="button" id="worker-control-cancel" class="worker-control-cancel" role="menuitem" data-worker-action="cancel" hidden>Cancelar ação pendente</button>
+        </div>
+        <div id="worker-control-feedback" class="worker-control-feedback" aria-live="polite"></div>
       </div>
     </aside>
 
@@ -2187,8 +2192,8 @@
       jiraBase: {{ jira_base | tojson }}
     };
   </script>
-  <script src="/static/js/cockpit.core.js?v=p5j"></script>
-  <script src="/static/js/cockpit.agent.js?v=salsa_v51"></script>
+  <script src="/static/js/cockpit.core.js?v=p5k"></script>
+  <script src="/static/js/cockpit.agent.js?v=salsa_v72"></script>
 
   <!-- ══ Modal: Criar/Editar Regra de Contexto ══ -->
   <div id="def-rule-modal" style="display:none; position:fixed; inset:0; z-index:10000; display:none; align-items:center; justify-content:center; background:rgba(0,0,0,0.55); backdrop-filter:blur(4px);">
@@ -2334,7 +2339,7 @@
             </div>
             <div style="display:flex; flex-direction:column; align-items:flex-start; gap:2px; flex-shrink:0;">
               <span style="font-size:11px; font-weight:700; color:#64748b; text-transform:uppercase;">Classificação</span>
-              <select id="salsa-modal-classification-code" aria-label="Classificação" onchange="applySalsaReadOnlyForClassification(this.value)" style="margin-top:2px; width:200px; font-size:0.85rem; font-weight:800; color:#4f46e5; font-family:monospace; background:#ffffff; border:1px solid #cbd5e1; border-radius:6px; padding:3px 6px; outline:none; cursor:pointer;">
+              <select id="salsa-modal-classification-code" aria-label="Classificação" onchange="handleSalsaClassificationChange(this.value)" style="margin-top:2px; width:200px; font-size:0.85rem; font-weight:800; color:#4f46e5; font-family:monospace; background:#ffffff; border:1px solid #cbd5e1; border-radius:6px; padding:3px 6px; outline:none; cursor:pointer;">
                 <option value="CREATE_USER">CREATE_USER</option>
                 <option value="UNLOCK_USER">UNLOCK_USER</option>
                 <option value="RESET_PASSWORD">RESET_PASSWORD</option>
@@ -2345,6 +2350,7 @@
                 <option value="CRIAR_CADEIA_PESQUISA">Criar Cadeias de Pesquisa</option>
                 <option value="ALTERAR_CADEIA_PESQUISA">Alterar cadeia de pesquisa</option>
                 <option value="ERRO_CADEIA_PESQUISA">Erro Cadeia de pesquisa</option>
+                <option value="COMPENSACAO_CONTAS_OB74">Compensação Contas OB74</option>
                 <option value="SEM_CONTEXTO">SEM CONTEXTO</option>
               </select>
             </div>
@@ -2429,22 +2435,6 @@
             </div>
           </div>
 
-          <!-- Suggested Next Action -->
-          <div style="padding:14px 16px; background:#f8fafc; border-left:4px solid #6366f1; border-radius:6px;">
-            <span style="font-size:11px; font-weight:700; color:#6366f1; text-transform:uppercase;">Próxima Ação Recomendada</span>
-            <div id="salsa-modal-next-action" style="font-size:0.9rem; font-weight:600; color:#1e293b; margin-top:3px;">-</div>
-          </div>
-
-          <!-- Historical Summary -->
-          <div id="salsa-modal-history-section" style="margin-top:4px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-              <span style="font-size:11px; font-weight:700; color:#64748b; text-transform:uppercase;">Histórico de Análises Anteriores</span>
-              <span id="salsa-modal-history-count" style="font-size:11px; color:#94a3b8;">0 versões</span>
-            </div>
-            <div id="salsa-modal-history-list" style="max-height:120px; overflow-y:auto; border:1px solid #f1f5f9; border-radius:8px; padding:6px; font-size:12px; display:flex; flex-direction:column; gap:4px;">
-              <span style="color:#94a3b8; font-style:italic;">Sem histórico prévio.</span>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -2454,7 +2444,7 @@
         <div style="display:flex; gap:10px;">
           <span id="salsa-create-user-status" role="status" aria-live="polite" style="font-size:11px; color:#475569; align-self:center; max-width:320px;"></span>
           <button type="button" id="salsa-create-user-btn" onclick="createSalsaUserFromTicket()" style="padding:8px 16px; font-size:0.82rem; font-weight:600; color:#ffffff; background:#4f46e5; border:none; border-radius:8px; cursor:pointer;">Criar utilizador</button>
-          <a id="salsa-create-log-btn" href="/api/salsa-it-agent/client-log" download="salsa_create_user.log" title="Guardar log da criação de utilizador" aria-label="Guardar log da criação de utilizador" style="display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px; color:#4f46e5; background:#eef2ff; border:1px solid #c7d2fe; border-radius:8px; text-decoration:none;"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg></a>
+          <button type="button" id="salsa-create-log-btn" onclick="copySalsaCreateLog()" title="Copiar log da criação de utilizador" aria-label="Copiar log da criação de utilizador" style="display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px; color:#4f46e5; background:#eef2ff; border:1px solid #c7d2fe; border-radius:8px; cursor:pointer;"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg></button>
           <button type="button" id="salsa-modal-reanalyze-btn" onclick="triggerSalsaManualReanalyze()" style="padding:8px 16px; font-size:0.82rem; font-weight:600; color:#4338ca; background:#e0e7ff; border:1px solid #c7d2fe; border-radius:8px; cursor:pointer; display:inline-flex; align-items:center; gap:6px;">
             🔄 Reanalisar Ticket
           </button>

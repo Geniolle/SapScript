@@ -209,6 +209,25 @@ class SalsaLevel1Classifier:
         norm_comments = normalize_text_for_search(clean_comments)
         norm_combined = f"{norm_summary}\n{norm_desc}\n{norm_comments}".strip()
 
+        # 2b. Processo FI Outros: temas diversos, classificação atribuída manualmente.
+        if "fi outros" in _normalize_plain(process_category):
+            extracted_entities = self.extractor.extract(clean_desc, clean_sum, requester=requester, comments_text=clean_comments)
+            extracted_entities.ticket_description = clean_desc or None
+            return AnalysisResult(
+                ticket_key=ticket_key,
+                classification=ClassificationCode.SEM_CONTEXTO,
+                level=AnalysisLevel.LEVEL_1,
+                status=AnalysisStatus.REVISION_REQUIRED,
+                intent=_intent_from_summary_and_description(summary, description),
+                justification="Processo FI Outros: classificação deve ser atribuída manualmente.",
+                extracted_data=_with_attachment(extracted_entities, attachment_summary),
+                missing_info=["Classificação manual do pedido FI Outros"],
+                suggested_next_action="Selecionar manualmente a classificação adequada para o pedido.",
+                requires_human_review=True,
+                confidence=0.4,
+                content_hash=content_hash,
+            )
+
         # 3. Check for obvious miscategorization (e.g. IZ-55652: budget, CJ30, franchisadas)
         for pat, reason in self.MISCATEGORIZATION_PATTERNS:
             if re.search(pat, norm_combined):

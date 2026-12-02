@@ -13081,12 +13081,22 @@
     }
 
     // Works both via event delegation (no args) and direct call (with args)
+    let jiraDeferredAutoRefresh = false;
+
+    function hasOpenJiraReplyPanel() {
+        return Boolean(document.querySelector('.reply-expand-panel.open'));
+    }
+
     function toggleReplyExpand(ticketKey, expandId) {
         const panel = document.getElementById(expandId);
         const link  = document.getElementById('summary-link-' + ticketKey.replace(/[^a-z0-9]/gi, '-'));
         if (!panel) return;
         const isOpen = panel.classList.toggle('open');
         if (link) link.classList.toggle('expanded', isOpen);
+        if (!isOpen && !hasOpenJiraReplyPanel() && jiraDeferredAutoRefresh) {
+            jiraDeferredAutoRefresh = false;
+            loadJiraTickets(true);
+        }
     }
 
     async function saveReplyComment(ticketKey, expandId) {
@@ -13978,6 +13988,19 @@
             return;
         }
 
+        // Preservar painéis de comentário abertos e respetivo rascunho durante qualquer re-render da tabela.
+        const preservedReplyPanels = new Map();
+        tbody.querySelectorAll('.reply-expand-panel.open').forEach((panel) => {
+            const expandId = panel.id;
+            const textarea = document.getElementById('reply-text-' + expandId);
+            preservedReplyPanels.set(expandId, {
+                text: textarea ? textarea.value : '',
+                focused: Boolean(textarea && document.activeElement === textarea),
+                selectionStart: textarea ? textarea.selectionStart : null,
+                selectionEnd: textarea ? textarea.selectionEnd : null,
+            });
+        });
+
         tbody.innerHTML = filtered.map(t => {
             const ticketKey = normalizeValue(t.key);
             const statusLower = normalizeValueLower(t.status);
@@ -14024,24 +14047,30 @@
             }
 
             // Check eligibility for Agente Salsa IT:
-            // Project IZ, Clayton Lopes as assignee, Process 'CA Acessos', not closed
+            // Project IZ, Clayton Lopes as assignee, Eligible processes, not closed
             const isClaytonAssignee = (t.assignee || '').toLowerCase().includes('clayton');
             // Processos elegíveis: mesmos valores por defeito que SALSA_AGENT_PROCESS no backend.
-            const salsaEligibleProcesses = ['ca acessos', 'fi extracto cadeias de pesquisa'];
+            const salsaEligibleProcesses = ['ca acessos', 'fi extracto cadeias de pesquisa', 'fi outros'];
             const processLower = (t.process || '').toLowerCase().trim();
             const isCaAcessos = salsaEligibleProcesses.some(p => processLower.includes(p)) || processLower.includes('acessos') || processLower === '28790';
             const isIzProject = (ticketKey.startsWith('IZ-') || (t.project || '').toUpperCase().includes('IZ'));
-            const isEligibleSalsaAgent = isClaytonAssignee && isCaAcessos && isIzProject;
+            const isEvolutiveSupplier = String(t.supplier || '').trim().toLowerCase() === 'evolutive';
+            const isEligibleSalsaAgent = isClaytonAssignee && isCaAcessos && isIzProject && isEvolutiveSupplier;
 
             let salsaAgentBtn = '';
             if (isEligibleSalsaAgent) {
+                const isValidSalsaClass = isSalsaClassificationValidForProcess(t.process, t.salsa_classification);
+                const salsaBtnBg = isValidSalsaClass
+                    ? 'background: linear-gradient(135deg, #6366f1, #4f46e5); box-shadow: 0 2px 5px rgba(99, 102, 241, 0.25);'
+                    : 'background: linear-gradient(135deg, #94a3b8, #64748b); box-shadow: 0 2px 5px rgba(100, 116, 139, 0.2);';
                 salsaAgentBtn = `
                     <button type="button" class="salsa-agent-btn" 
                             data-ticket-key="${escapeHtml(ticketKey)}"
                             data-ticket-summary="${escapeHtml(t.summary)}"
+                            data-salsa-valid="${isValidSalsaClass ? 'true' : 'false'}"
                             onclick="openSalsaDiagnosticModal('${escapeHtml(ticketKey)}', '${escapeHtml(t.summary.replace(/'/g, "\\'"))}')"
                             title="Agente IA: Diagnóstico e pré-classificação passiva (Fase 1)"
-                            style="display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; font-size: 11px; font-weight: 700; border-radius: 6px; background: linear-gradient(135deg, #6366f1, #4f46e5); color: #ffffff; border: none; cursor: pointer; box-shadow: 0 2px 5px rgba(99, 102, 241, 0.25); vertical-align: middle; margin-left: 6px; transition: transform 0.15s ease;"
+                            style="display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; font-size: 11px; font-weight: 700; border-radius: 6px; ${salsaBtnBg} color: #ffffff; border: none; cursor: pointer; vertical-align: middle; margin-left: 6px; transition: transform 0.15s ease;"
                             onmouseover="this.style.transform='scale(1.05)'"
                             onmouseout="this.style.transform='scale(1)'">
                         <span style="font-size: 11px;">🤖</span>
@@ -14186,6 +14215,24 @@
                 </tr>
             `;
         }).join('');
+        preservedReplyPanels.forEach((state, expandId) => {
+            const panel = document.getElementById(expandId);
+            if (!panel) return;
+            panel.classList.add('open');
+            const safeKey = expandId.replace(/^reply-expand-/, '');
+            const link = document.getElementById('summary-link-' + safeKey);
+            if (link) link.classList.add('expanded');
+            const textarea = document.getElementById('reply-text-' + expandId);
+            if (textarea) {
+                textarea.value = state.text;
+                if (state.focused) {
+                    textarea.focus();
+                    if (state.selectionStart !== null && state.selectionEnd !== null) {
+                        textarea.setSelectionRange(state.selectionStart, state.selectionEnd);
+                    }
+                }
+            }
+        });
         updateJiraKpis(filtered);
     }
 
@@ -14427,8 +14474,13 @@
                 (ticketsWrapper && ticketsWrapper.style.display !== 'none') ||
                 (dashWrapper && dashWrapper.style.display !== 'none') ||
                 (jiraView && jiraView.style.display !== 'none');
-            // Refresh whenever any JIRA surface is visible so the UI does not stay stale.
+            // Refresh whenever any JIRA surface is visible, pausing while an inline comment panel is open.
             if (jiraVisible) {
+                if (hasOpenJiraReplyPanel()) {
+                    jiraDeferredAutoRefresh = true;
+                    return;
+                }
+                jiraDeferredAutoRefresh = false;
                 await loadJiraTickets(true);
                 if (dashWrapper && dashWrapper.style.display !== 'none') {
                     applyDashFilters();
@@ -16387,13 +16439,8 @@
                 throw new Error('Não foi possível obter o resultado da análise.');
             }
 
-            // Load history
-            loadSalsaModalHistory(ticketKey);
-            // FI Extracto Cadeias de Pesquisa: enriquecer a Intenção com o resumo do anexo xlsx.
-            const ticketForAttachment = jiraTickets.find(t => t.key === ticketKey);
-            if (String((ticketForAttachment && ticketForAttachment.process) || '').toLowerCase().includes('cadeias de pesquisa')) {
-                refreshSalsaCadeiaAttachmentAnalysis(ticketKey);
-            }
+            // Para todos os processos: validar sempre se existem anexos (xlsx), registar evidência e mostrar conteúdo.
+            refreshSalsaTicketAttachments(ticketKey);
         } catch (err) {
             if (elLoading) elLoading.style.display = 'none';
             if (elContent) elContent.style.display = 'flex';
@@ -16442,7 +16489,7 @@
         });
         // O botão de criação não executa reset: enquanto o fluxo de reset não existe, fica desativado.
         const createBtn = document.getElementById('salsa-create-user-btn');
-        if (createBtn) {
+        if (createBtn && !isSalsaCadeiaTicket(currentSalsaModalKey) && !isSalsaFiOutrosTicket(currentSalsaModalKey)) {
             createBtn.textContent = readOnly ? 'Reset Password' : 'Criar utilizador';
             // Reset: RH preenchido + utilizador SAP validado (✓) + pelo menos um ambiente marcado.
             const samValid = (document.getElementById('salsa-sap-user-mark')?.textContent || '').startsWith('✓');
@@ -16499,6 +16546,33 @@
             }).catch(() => {});
         } catch (e) { /* o log nunca interrompe o fluxo */ }
     }
+
+    // Copia o log de criação de utilizador para a área de transferência (sem transferir ficheiro).
+    window.copySalsaCreateLog = async function() {
+        const status = document.getElementById('salsa-create-user-status');
+        const setStatus = (text, color) => { if (status) { status.textContent = text; status.style.color = color || '#475569'; } };
+        try {
+            const res = await fetch('/api/salsa-it-agent/client-log', { cache: 'no-store' });
+            if (!res.ok) throw new Error('Falha ao ler o log.');
+            const text = await res.text();
+            try {
+                await navigator.clipboard.writeText(text);
+            } catch (e) {
+                const area = document.createElement('textarea');
+                area.value = text;
+                area.style.position = 'fixed';
+                area.style.opacity = '0';
+                document.body.appendChild(area);
+                area.select();
+                const ok = document.execCommand('copy');
+                area.remove();
+                if (!ok) throw new Error('Não foi possível copiar.');
+            }
+            setStatus(`Log copiado (${text.split('\n').filter(Boolean).length} linhas).`, '#15803d');
+        } catch (error) {
+            setStatus(error.message || 'Erro ao copiar o log.', '#dc2626');
+        }
+    };
 
     // Username SAP da referência: pesquisa por username e, se não encontrar, por primeiro/último nome.
     async function findSalsaRefUserForCreate(value) {
@@ -16636,7 +16710,6 @@
             const data = await res.json();
             if (data && data.analysis) {
                 renderSalsaModalData(data.analysis);
-                loadSalsaModalHistory(currentSalsaModalKey);
             }
         } catch (err) {
             alert('Erro ao reanalisar: ' + err.message);
@@ -16783,7 +16856,70 @@
         return String((t && t.process) || '').toLowerCase().includes('cadeias de pesquisa');
     }
 
-    // Bloco do anexo (xlsx) no lugar do cartão de utilizador; só para FI Extracto Cadeias de Pesquisa.
+    function isSalsaFiOutrosTicket(ticketKey) {
+        const t = jiraTickets.find(x => x.key === ticketKey);
+        return String((t && t.process) || '').toLowerCase().includes('fi outros');
+    }
+
+    function isSalsaClassificationValidForProcess(processName, classification) {
+        const code = String(classification || '').toUpperCase().trim();
+        if (!code) return false;
+        const proc = String(processName || '').toLowerCase().trim();
+        if (proc.includes('cadeias de pesquisa')) {
+            return ['CRIAR_CADEIA_PESQUISA', 'ALTERAR_CADEIA_PESQUISA', 'ERRO_CADEIA_PESQUISA'].includes(code);
+        }
+        if (proc.includes('fi outros')) {
+            return ['COMPENSACAO_CONTAS_OB74'].includes(code);
+        }
+        if (proc.includes('acessos') || proc === '28790') {
+            return ['CREATE_USER', 'UNLOCK_USER', 'RESET_PASSWORD'].includes(code);
+        }
+        return false;
+    }
+
+    function updateSalsaAgentButtonAppearance(ticketKey, classification) {
+        if (!ticketKey) return;
+        const t = jiraTickets.find(x => x.key === ticketKey);
+        if (t) t.salsa_classification = classification || '';
+        const btn = document.querySelector(`.salsa-agent-btn[data-ticket-key="${CSS.escape(ticketKey)}"]`);
+        if (!btn) return;
+        const isValid = isSalsaClassificationValidForProcess(t ? t.process : '', classification);
+        btn.dataset.salsaValid = isValid ? 'true' : 'false';
+        btn.style.background = isValid
+            ? 'linear-gradient(135deg, #6366f1, #4f46e5)'
+            : 'linear-gradient(135deg, #94a3b8, #64748b)';
+        btn.style.boxShadow = isValid
+            ? '0 2px 5px rgba(99, 102, 241, 0.25)'
+            : '0 2px 5px rgba(100, 116, 139, 0.2)';
+    }
+
+    window.handleSalsaClassificationChange = async function(value) {
+        window.applySalsaReadOnlyForClassification(value);
+        const ticketKey = currentSalsaModalKey;
+        if (!ticketKey || !value) return;
+        updateSalsaAgentButtonAppearance(ticketKey, value);
+        try {
+            const res = await fetch(`/api/salsa-it-agent/tickets/${encodeURIComponent(ticketKey)}/classification`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({ classification: value })
+            });
+            if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                if (data && data.analysis && isSalsaModalRequestCurrent(ticketKey)) {
+                    renderSalsaModalData(data.analysis);
+                    const attSummary = data.analysis.extracted_data && data.analysis.extracted_data.attachment_summary;
+                    if (value === 'COMPENSACAO_CONTAS_OB74' && attSummary) {
+                        validateSalsaOb74Evidence(ticketKey, attSummary);
+                    }
+                }
+            }
+        } catch (err) {
+            console.error('Erro ao guardar classificação manual:', err);
+        }
+    };
+
+    // Bloco do anexo (xlsx): apresenta o conteúdo em tabela para todos os processos que tenham anexos.
     function renderSalsaAttachmentCard(analysis) {
         const userCard = document.getElementById('salsa-card-user');
         if (!userCard || !userCard.parentNode) return;
@@ -16795,25 +16931,31 @@
             userCard.parentNode.insertBefore(card, userCard);
         }
         const summary = (analysis && analysis.extracted_data && analysis.extracted_data.attachment_summary) || null;
-        const files = ((summary && summary.files) || []).filter(f => !f.error);
-        if (!isSalsaCadeiaTicket(currentSalsaModalKey) || files.length === 0) {
+        const files = ((summary && summary.files) || []).filter(f => f && !f.error);
+        if (files.length === 0) {
             card.style.display = 'none';
             card.innerHTML = '';
             return;
         }
+        const isCadeia = isSalsaCadeiaTicket(currentSalsaModalKey);
         const list = (distinct, key) => ((distinct && distinct[key]) || []).map(v => escapeHtml(v)).join(', ') || '-';
         const rows = files.map(f => {
             const d = f.distinct || {};
-            const hiddenColumns = ['STATUS', 'MSG'];
+            const hiddenColumns = ['STATUS', 'MSG', 'ORIGINAL_SHEET', '_ORIGINAL_SHEET_'];
             const header = (f.header || []).filter(h => h && !hiddenColumns.includes(h));
             const ruleRows = (f.rows || []);
-            const headCells = header.map(h => `<th style="text-align:left; padding:4px 6px; border-bottom:1px solid #e2e8f0; font-size:0.7rem; color:#64748b; white-space:nowrap;">${escapeHtml(h)}</th>`).join('');
+            const headLabels = { 'OPERAÇÃO EXTERNA': 'OE', 'SINAL (+/-)': '(+/-)' };
+            const headCells = header.map(h => `<th style="text-align:left; padding:4px 6px; border-bottom:1px solid #e2e8f0; font-size:0.7rem; color:#64748b; white-space:nowrap;">${escapeHtml(headLabels[h] || h)}</th>`).join('');
             const bodyRows = ruleRows.map(r => `<tr>${header.map(h => `<td style="padding:4px 6px; border-bottom:1px solid #f1f5f9; font-size:0.74rem; color:#1e293b; white-space:nowrap;">${escapeHtml(r[h] || '')}</td>`).join('')}</tr>`).join('');
+            const hasCadeiaMeta = isCadeia || Boolean(d['NOME CADEIA DE PESQUISA'] || d['BANCO']);
+            const metaHtml = hasCadeiaMeta
+                ? `<div><strong>Cadeia:</strong> ${list(d, 'NOME CADEIA DE PESQUISA')}</div>
+                   <div><strong>Empresa:</strong> ${list(d, 'EMPRESA')} &nbsp; <strong>Banco:</strong> ${list(d, 'BANCO')}</div>
+                   <div><strong>Regras:</strong> ${Number(f.rules || 0)}</div>`
+                : `<div><strong>Registos:</strong> ${Number(f.rules || 0)}</div>`;
             return `<div style="margin-top:8px; font-size:0.82rem; color:#1e293b; line-height:1.5;">
-                <div><strong>Ficheiro:</strong> ${escapeHtml(f.file || '')} (folha ${escapeHtml(f.sheet || '')})</div>
-                <div><strong>Cadeia:</strong> ${list(d, 'NOME CADEIA DE PESQUISA')}</div>
-                <div><strong>Empresa:</strong> ${list(d, 'EMPRESA')} &nbsp; <strong>Banco:</strong> ${list(d, 'BANCO')}</div>
-                <div><strong>Regras:</strong> ${Number(f.rules || 0)}</div>
+                <div><strong>Ficheiro:</strong> ${escapeHtml(f.file || '')}${f.sheet ? ` (folha ${escapeHtml(f.sheet)})` : ''}</div>
+                ${metaHtml}
                 ${ruleRows.length ? `<div style="margin-top:8px; overflow-x:auto;"><table style="border-collapse:collapse; width:100%;"><thead><tr>${headCells}</tr></thead><tbody>${bodyRows}</tbody></table></div>` : ''}
             </div>`;
         }).join('');
@@ -16821,15 +16963,223 @@
         card.innerHTML = `<div style="font-size:12px; font-weight:700; color:#64748b; text-transform:uppercase; letter-spacing:0.05em;">Anexo do ticket (xlsx)</div>${rows}`;
     }
 
-    // Pede o resumo do anexo ao worker (pasta temporária do utilizador) e reanalisa o ticket com esse contexto.
-    async function refreshSalsaCadeiaAttachmentAnalysis(ticketKey) {
+    function renderSalsaCadeiaValidationEvidence(evidences, missing) {
+        const evList = document.getElementById('salsa-modal-evidences-list');
+        const missList = document.getElementById('salsa-modal-missing-list');
+        if (evList) {
+            evList.innerHTML = evidences.length
+                ? evidences.map(item => `<li>${escapeHtml(item)}</li>`).join('')
+                : '<li>Nenhuma evidência registada</li>';
+        }
+        if (missList) {
+            missList.innerHTML = missing.length
+                ? missing.map(item => `<li>${escapeHtml(item)}</li>`).join('')
+                : '<li style="color:#16a34a;">Nenhuma informação crítica em falta</li>';
+        }
+    }
+
+    function setSalsaCadeiaFooterStatus(message, color = '#475569') {
+        const status = document.getElementById('salsa-create-user-status');
+        if (!status) return;
+        status.textContent = message;
+        status.style.color = color;
+    }
+
+    async function validateSalsaCadeiaEvidence(ticketKey, summary) {
+        const files = ((summary && summary.files) || []).filter(file => file && !file.error);
+        if (files.length !== 1) {
+            renderSalsaCadeiaValidationEvidence([], ['Anexo XLSX inexistente ou inválido']);
+            setSalsaCadeiaFooterStatus('Validação não concluída: anexo XLSX inexistente ou inválido.', '#dc2626');
+            return;
+        }
+        const file = files[0];
+        const evidences = [`Anexo XLSX identificado: ${file.file}${file.sheet ? ` (folha ${file.sheet})` : ''}`];
+        renderSalsaCadeiaValidationEvidence(evidences, ['Validação SAP em curso']);
+        setSalsaCadeiaFooterStatus('⏳ A validar TPAMA e T028P no SAP...');
+        const excelPath = `${summary.folder}\\${file.file}`;
+        try {
+            const startRes = await fetch('/api/salsa-it-agent/otpm/validate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({ environment: 'DEV', excel_path: excelPath })
+            });
+            const startData = await startRes.json().catch(() => ({}));
+            if (!startRes.ok || !startData.job_id) throw new Error(startData.detail || 'Job de validação indisponível');
+            const deadline = Date.now() + 120000;
+            while (Date.now() < deadline) {
+                await new Promise(resolve => setTimeout(resolve, 2000));
+                if (!isSalsaModalRequestCurrent(ticketKey)) return;
+                const pollRes = await fetch(`/api/salsa-it-agent/otpm/validate/${encodeURIComponent(startData.job_id)}`, {
+                    headers: { 'Accept': 'application/json' }
+                });
+                const pollData = await pollRes.json().catch(() => ({}));
+                if (pollData.state === 'pending' || pollData.state === 'running') continue;
+                if (!pollRes.ok || pollData.state !== 'succeeded') throw new Error(pollData.message || 'Validação RFC falhou');
+
+                const missing = [];
+                const result = pollData.result || {};
+                const chains = result.chains || [];
+                if (result.ok === false && chains.length === 0) {
+                    missing.push(`Não foi possível validar no SAP: ${result.message || 'resultado inválido'}`);
+                }
+                for (const chain of chains) {
+                    const panam = chain.panam || chain.raw_name || '-';
+                    const tpamaStatus = String((chain.tpama && chain.tpama.status) || '');
+                    if (tpamaStatus === 'EXISTE') evidences.push(`Cadeia existente na TPAMA: ${panam}`);
+                    else if (tpamaStatus === 'ERRO RFC') missing.push(`Não foi possível validar no SAP a cadeia ${panam}`);
+                    else missing.push(`Cadeia não existente na TPAMA: ${panam}`);
+
+                    const t028pStatus = String((chain.t028p && chain.t028p.status) || '');
+                    if (t028pStatus === 'ERRO RFC') {
+                        missing.push(`Não foi possível validar no SAP as atribuições da cadeia ${panam}`);
+                        continue;
+                    }
+                    for (const assignment of (chain.assignments || [])) {
+                        const detail = `${panam} — Empresa ${assignment.empresa || '-'} / Banco ${assignment.banco || '-'} / Conta ${assignment.id_conta || '-'}`;
+                        if (assignment.exists_in_sap) evidences.push(`Atribuição existente na T028P: ${detail}`);
+                        else missing.push(`Atribuição não existente na T028P: ${detail}`);
+                    }
+                    for (const divergence of ((chain.t028p && chain.t028p.divergencias) || [])) {
+                        missing.push(`Atribuição divergente na T028P: ${panam} — ${divergence}`);
+                    }
+                }
+                renderSalsaCadeiaValidationEvidence(evidences, missing);
+                setSalsaCadeiaFooterStatus('✓ Validação concluída.', '#15803d');
+                return;
+            }
+            throw new Error('Tempo esgotado na validação SAP');
+        } catch (error) {
+            renderSalsaCadeiaValidationEvidence(evidences, [`Não foi possível validar no SAP: ${error.message || 'erro desconhecido'}`]);
+            setSalsaCadeiaFooterStatus(`Validação não concluída: ${error.message || 'erro desconhecido'}`, '#dc2626');
+        }
+    }
+
+    function applySalsaOb74StatusColumn(validatedRows) {
+        const card = document.getElementById('salsa-card-attachment');
+        if (!card || !Array.isArray(validatedRows) || validatedRows.length === 0) return;
+        const table = card.querySelector('table');
+        if (!table) return;
+        const headerRow = table.querySelector('thead tr');
+        const bodyRows = table.querySelectorAll('tbody tr');
+        if (!headerRow || !bodyRows.length) return;
+
+        let th = headerRow.querySelector('th[data-ob74-col="1"]');
+        if (!th) {
+            th = document.createElement('th');
+            th.dataset.ob74Col = '1';
+            th.style.cssText = 'text-align:left; padding:4px 6px; border-bottom:1px solid #e2e8f0; font-size:0.7rem; color:#64748b; white-space:nowrap;';
+            th.textContent = 'SAP (TF123)';
+            headerRow.appendChild(th);
+        }
+
+        bodyRows.forEach((tr, idx) => {
+            const info = validatedRows[idx];
+            let td = tr.querySelector('td[data-ob74-col="1"]');
+            if (!td) {
+                td = document.createElement('td');
+                td.dataset.ob74Col = '1';
+                td.style.cssText = 'padding:4px 6px; border-bottom:1px solid #f1f5f9; font-size:0.72rem; white-space:nowrap;';
+                tr.appendChild(td);
+            }
+            if (!info) {
+                td.textContent = '-';
+                return;
+            }
+            if (info.action === 'CRIAR') {
+                td.innerHTML = '<span style="display:inline-block; padding:1px 7px; border-radius:999px; font-weight:700; background:#dbeafe; color:#1d4ed8;">Criar</span>';
+            } else if (info.action === 'MODIFICAR') {
+                const diffTitle = (info.differences || [])
+                    .map(d => `${d.field}: SAP=${d.sap_value || '(vazio)'} → Excel=${d.excel_value || '(vazio)'}`)
+                    .join(' | ');
+                td.innerHTML = `<span title="${escapeHtml(diffTitle)}" style="display:inline-block; padding:1px 7px; border-radius:999px; font-weight:700; background:#fef3c7; color:#b45309; cursor:help;">Modificar</span>`;
+            } else {
+                td.innerHTML = '<span style="display:inline-block; padding:1px 7px; border-radius:999px; font-weight:700; background:#dcfce7; color:#15803d;">Existe (Igual)</span>';
+            }
+        });
+    }
+
+    async function validateSalsaOb74Evidence(ticketKey, summary) {
+        const files = ((summary && summary.files) || []).filter(file => file && !file.error);
+        if (files.length !== 1) return;
+        const file = files[0];
+        const baseEvidence = `Anexo XLSX identificado: ${file.file}${file.sheet ? ` (folha ${file.sheet})` : ''}`;
+        renderSalsaCadeiaValidationEvidence([baseEvidence], ['Validação RFC TF123 (OB74) em curso']);
+        setSalsaCadeiaFooterStatus('⏳ A validar TF123 (OB74) no SAP (DEV)...');
+        const excelPath = `${summary.folder}\\${file.file}`;
+        try {
+            const startRes = await fetch('/api/salsa-it-agent/ob74/validate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({ environment: 'DEV', excel_path: excelPath })
+            });
+            const startData = await startRes.json().catch(() => ({}));
+            if (!startRes.ok || !startData.job_id) throw new Error(startData.detail || 'Job de validação OB74 indisponível');
+            const deadline = Date.now() + 120000;
+            while (Date.now() < deadline) {
+                await new Promise(resolve => setTimeout(resolve, 2000));
+                if (!isSalsaModalRequestCurrent(ticketKey)) return;
+                const pollRes = await fetch(`/api/salsa-it-agent/ob74/validate/${encodeURIComponent(startData.job_id)}`, {
+                    headers: { 'Accept': 'application/json' }
+                });
+                const pollData = await pollRes.json().catch(() => ({}));
+                if (pollData.state === 'pending' || pollData.state === 'running') continue;
+                if (!pollRes.ok || pollData.state !== 'succeeded') throw new Error(pollData.message || 'Validação RFC OB74 falhou');
+
+                const result = pollData.result || {};
+                const evidences = [baseEvidence];
+                const missing = [];
+                if (result.ok === false) {
+                    missing.push(`Não foi possível validar TF123 no SAP: ${result.message || 'resultado inválido'}`);
+                } else {
+                    const s = result.summary || {};
+                    const env = result.environment || 'DEV';
+                    evidences.push(`Validação RFC TF123 (${env}): ${Number(s.sem_alteracao || 0)} igual(is), ${Number(s.modificar || 0)} para modificar, ${Number(s.criar || 0)} para criar`);
+                    const rows = result.rows || [];
+                    rows.forEach(r => {
+                        const keyLabel = `${r.ktopl} / ${r.koart} / ${r.kont1_raw}–${r.kont2_raw}`;
+                        if (r.action === 'CRIAR') {
+                            evidences.push(`${keyLabel}: NÃO EXISTE na TF123 (CRIAR)`);
+                        } else if (r.action === 'MODIFICAR') {
+                            const diffStr = (r.differences || [])
+                                .map(d => `${d.field}: ${d.sap_value || '∅'} → ${d.excel_value || '∅'}`)
+                                .join(', ');
+                            evidences.push(`${keyLabel}: DIVERGENTE na TF123 (MODIFICAR: ${diffStr})`);
+                        } else {
+                            evidences.push(`${keyLabel}: EXISTE IGUAL na TF123`);
+                        }
+                    });
+                    applySalsaOb74StatusColumn(rows);
+                }
+                renderSalsaCadeiaValidationEvidence(evidences, missing);
+                setSalsaCadeiaFooterStatus('Validação TF123 (OB74) concluída.', '#15803d');
+                return;
+            }
+            throw new Error('Tempo esgotado a validar TF123 no SAP');
+        } catch (error) {
+            if (!isSalsaModalRequestCurrent(ticketKey)) return;
+            renderSalsaCadeiaValidationEvidence([baseEvidence], [`Não foi possível validar TF123 no SAP: ${error.message || 'erro desconhecido'}`]);
+            setSalsaCadeiaFooterStatus(`Validação OB74 não concluída: ${error.message || 'erro desconhecido'}`, '#dc2626');
+        }
+    }
+
+    // Valida sempre se existem anexos (xlsx) no ticket via worker, regista evidência e apresenta o conteúdo.
+    async function refreshSalsaTicketAttachments(ticketKey) {
         const deadline = Date.now() + 120000;
+        const isCadeia = isSalsaCadeiaTicket(ticketKey);
+        if (isCadeia) {
+            setSalsaCadeiaFooterStatus('⏳ A ler o anexo do ticket...');
+        } else {
+            setSalsaCadeiaFooterStatus('⏳ A verificar anexos do ticket...');
+        }
         try {
             const startRes = await fetch(`/api/salsa-it-agent/tickets/${encodeURIComponent(ticketKey)}/attachment-summary`, {
                 method: 'POST', headers: { 'Accept': 'application/json' }
             });
             const startData = await startRes.json().catch(() => ({}));
-            if (!startRes.ok || !startData.job_id) return;
+            if (!startRes.ok || !startData.job_id) {
+                if (!isCadeia) setSalsaCadeiaFooterStatus('');
+                return;
+            }
             let jobId = startData.job_id;
             while (Date.now() < deadline) {
                 await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -16839,23 +17189,137 @@
                 });
                 const pollData = await pollRes.json().catch(() => ({}));
                 if (pollData.state === 'pending' || pollData.state === 'running') continue;
-                if (pollData.state !== 'succeeded') return;
-                const res = await fetch(`/api/salsa-it-agent/tickets/${encodeURIComponent(ticketKey)}/analyze`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ force_reanalyze: true, attachment_job_id: jobId })
-                });
-                const data = await res.json().catch(() => ({}));
-                if (res.ok && data.analysis && isSalsaModalRequestCurrent(ticketKey)) {
-                    renderSalsaModalData(data.analysis);
-                    loadSalsaModalHistory(ticketKey);
+                if (pollData.state !== 'succeeded') {
+                    if (isCadeia) {
+                        setSalsaCadeiaFooterStatus('Validação não concluída: não foi possível ler o anexo.', '#dc2626');
+                    } else {
+                        setSalsaCadeiaFooterStatus('');
+                    }
+                    return;
+                }
+                const summary = pollData.summary;
+                if (isCadeia) {
+                    const res = await fetch(`/api/salsa-it-agent/tickets/${encodeURIComponent(ticketKey)}/analyze`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ force_reanalyze: true, attachment_job_id: jobId })
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok && data.analysis && isSalsaModalRequestCurrent(ticketKey)) {
+                        renderSalsaModalData(data.analysis);
+                        await validateSalsaCadeiaEvidence(ticketKey, summary);
+                    }
+                } else {
+                    const res = await fetch(`/api/salsa-it-agent/tickets/${encodeURIComponent(ticketKey)}/attachment-summary`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                        body: JSON.stringify({ job_id: jobId })
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok && data.analysis && isSalsaModalRequestCurrent(ticketKey)) {
+                        renderSalsaModalData(data.analysis);
+                        if (data.analysis.classification === 'COMPENSACAO_CONTAS_OB74') {
+                            await validateSalsaOb74Evidence(ticketKey, summary);
+                            return;
+                        }
+                    }
+                    setSalsaCadeiaFooterStatus('');
                 }
                 return;
             }
+            if (!isCadeia) setSalsaCadeiaFooterStatus('');
         } catch (error) {
-            // Sem resumo do anexo: a análise continua sem este contexto.
+            if (isCadeia) {
+                setSalsaCadeiaFooterStatus(`Validação não concluída: ${error.message || 'erro ao ler o anexo'}`, '#dc2626');
+            } else {
+                setSalsaCadeiaFooterStatus('');
+            }
         }
     }
+
+    // Cadeias de Pesquisa: anexo xlsx -> validação RFC -> Dry-Run -> execução OTPM (DEV).
+    window.createSalsaCadeiaFromTicket = async function() {
+        const ticketKey = currentSalsaModalKey;
+        const btn = document.getElementById('salsa-create-user-btn');
+        const status = document.getElementById('salsa-create-user-status');
+        if (!ticketKey || !btn || !status) return;
+        const setStatus = (text, color) => { status.textContent = text; status.style.color = color || '#475569'; };
+        const enc = encodeURIComponent(ticketKey);
+        logSalsaCreate('cadeia_start', ticketKey);
+        const sleep = () => new Promise((resolve) => setTimeout(resolve, 2000));
+        const postJson = async (url, body) => {
+            const res = await fetch(url, {
+                method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify(body || {})
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.detail || 'Pedido falhou.');
+            return data;
+        };
+        const poll = async (url, timeoutMs = 300000) => {
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() < deadline) {
+                await sleep();
+                const data = await fetch(url, { headers: { 'Accept': 'application/json' } }).then((r) => r.json().catch(() => ({})));
+                if (data.state !== 'pending' && data.state !== 'running') return data;
+            }
+            throw new Error('Tempo esgotado a aguardar o worker.');
+        };
+        btn.disabled = true;
+        try {
+            setStatus('A localizar o ficheiro do anexo...');
+            const start = await postJson(`/api/salsa-it-agent/tickets/${enc}/attachment-summary`);
+            const att = await poll(`/api/salsa-it-agent/tickets/${enc}/attachment-summary/${encodeURIComponent(start.job_id)}`);
+            if (att.state !== 'succeeded') throw new Error(att.message || 'Resumo do anexo indisponível.');
+            const files = ((att.summary && att.summary.files) || []).filter((f) => f && !f.error);
+            if (files.length !== 1) throw new Error(`Esperado 1 ficheiro xlsx no anexo; encontrados ${files.length}.`);
+            const excelPath = `${att.summary.folder}\\${files[0].file}`;
+
+            setStatus('A validar cadeias via RFC...');
+            const val = await postJson('/api/salsa-it-agent/otpm/validate', { environment: 'DEV', excel_path: excelPath });
+            const valRes = await poll(`/api/salsa-it-agent/otpm/validate/${encodeURIComponent(val.job_id)}`);
+            const vr = valRes.result || {};
+            if (valRes.state !== 'succeeded' || !vr.ok) {
+                const rfcErrors = (vr.chains || []).flatMap((c) => [c.tpama && c.tpama.status === 'ERRO RFC' ? c.tpama.message : '', c.t028p && c.t028p.status === 'ERRO RFC' ? c.t028p.message : '']).filter(Boolean);
+                throw new Error(rfcErrors[0] || vr.message || valRes.message || 'Validação falhou.');
+            }
+            // Existência: cadeia (TPAMA) e atribuições (T028P). Só cria o que falta.
+            const chains = vr.chains || [];
+            const createChains = chains.filter((c) => c.action_needed === 'CRIAR_CADEIA_E_ATRIBUICOES').length;
+            const assignCount = chains.reduce((n, c) => n + (c.assignments || []).filter((a) => a.action_needed !== 'NENHUMA').length, 0);
+            if (createChains === 0 && assignCount === 0) {
+                logSalsaCreate('cadeia_nothing_to_do', 'cadeia e atribuições já existem');
+                setStatus('Cadeia e atribuições já existem. Nada a fazer.', '#15803d');
+                return;
+            }
+
+            setStatus('A simular criação (Dry-Run)...');
+            const dry = await postJson('/api/salsa-it-agent/otpm/dry-run', { environment: 'DEV', excel_path: excelPath });
+            const dryRes = await poll(`/api/salsa-it-agent/otpm/dry-run/${encodeURIComponent(dry.job_id)}`);
+            if (dryRes.state !== 'succeeded' || !dryRes.result || !dryRes.result.ok) {
+                throw new Error((dryRes.result && dryRes.result.message) || dryRes.message || 'Dry-Run falhou.');
+            }
+            const actions = Number(dryRes.result.total_actions_needed || 0);
+            setStatus('');
+            const resumo = `${createChains} cadeia(s) e ${assignCount} atribuição(ões)`;
+            logSalsaCreate('cadeia_auto_confirmed', `${resumo} em DEV a partir de ${files[0].file}`);
+            setStatus('A executar criação no SAP (DEV)...');
+            // Request: o worker procura a existente pela chave Jira; se não existir, cria com "{chave} - {título}".
+            const ticketSummary = ((jiraTickets.find((t) => t.key === ticketKey)) || {}).summary || 'Cadeias de Pesquisa';
+            const conf = await postJson('/api/salsa-it-agent/otpm/confirm', {
+                dry_run_job_id: dry.job_id, request_number: '', request_description: `${ticketKey} - ${ticketSummary}`
+            });
+            const confRes = await poll(`/api/salsa-it-agent/otpm/confirm/${encodeURIComponent(conf.job_id)}`, 600000);
+            if (confRes.state !== 'succeeded') throw new Error(confRes.message || 'Execução falhou.');
+            logSalsaCreate('cadeia_ok', `${createChains} cadeia(s), ${assignCount} atribuição(ões) em DEV`);
+            setStatus('Cadeias de pesquisa criadas em DEV.', '#15803d');
+        } catch (error) {
+            logSalsaCreate('error', error.message || 'Erro ao criar cadeias de pesquisa.');
+            setStatus(error.message || 'Erro ao criar cadeias de pesquisa.', '#dc2626');
+        } finally {
+            btn.disabled = false;
+        }
+    };
 
     async function searchSalsaHrData() {
         if (!currentSalsaModalKey) return;
@@ -16931,29 +17395,55 @@
         }
     }
 
-    // CA Acessos: só CREATE_USER, UNLOCK_USER e RESET_PASSWORD. FI Extracto Cadeias de Pesquisa: só as 4 de cadeia. A classificação atual fica sempre visível.
+    // CA Acessos: só CREATE_USER, UNLOCK_USER e RESET_PASSWORD. FI Extracto Cadeias de Pesquisa: só as 4 de cadeia. FI Outros: opções manuais + SEM_CONTEXTO. A classificação atual fica sempre visível.
     function applySalsaClassificationOptions(current) {
         const select = document.getElementById('salsa-modal-classification-code');
         if (!select) return;
-        // FI Extracto Cadeias de Pesquisa: o cartão de dados de utilizador RH/referência não se aplica.
+        // FI Extracto Cadeias de Pesquisa e FI Outros: o cartão de dados de utilizador RH/referência não se aplica.
         const ticketForCard = jiraTickets.find(t => t.key === currentSalsaModalKey);
-        const isCadeiaCard = String((ticketForCard && ticketForCard.process) || '').toLowerCase().includes('cadeias de pesquisa');
+        const cardProcessLower = String((ticketForCard && ticketForCard.process) || '').toLowerCase().trim();
+        const isCadeiaCard = cardProcessLower.includes('cadeias de pesquisa');
+        const isFiOutrosCard = cardProcessLower.includes('fi outros');
         const userCard = document.getElementById('salsa-card-user');
-        if (userCard) userCard.style.display = isCadeiaCard ? 'none' : '';
+        if (userCard) userCard.style.display = (isCadeiaCard || isFiOutrosCard) ? 'none' : '';
+        // Cadeias: botão cria cadeias (OTPM). FI Outros: sem botão de execução por enquanto.
+        const footerBtn = document.getElementById('salsa-create-user-btn');
+        if (footerBtn && isFiOutrosCard) {
+            footerBtn.style.display = 'none';
+        } else if (footerBtn && isCadeiaCard) {
+            footerBtn.style.display = '';
+            footerBtn.textContent = 'Criar Cadeia de Pesquisa';
+            footerBtn.onclick = () => window.createSalsaCadeiaFromTicket();
+            footerBtn.disabled = false;
+            footerBtn.style.opacity = '';
+            footerBtn.style.cursor = 'pointer';
+        } else if (footerBtn) {
+            footerBtn.style.display = '';
+            if (footerBtn.textContent === 'Criar Cadeia de Pesquisa') {
+                footerBtn.textContent = 'Criar utilizador';
+                footerBtn.onclick = () => window.createSalsaUserFromTicket();
+                footerBtn.disabled = false;
+                footerBtn.style.opacity = '';
+                footerBtn.style.cursor = 'pointer';
+            }
+        }
         if (!window.salsaClassificationMasterOptions) {
             window.salsaClassificationMasterOptions = Array.from(select.options).map(o => ({ value: o.value, text: o.textContent }));
         }
         const ticket = jiraTickets.find(t => t.key === currentSalsaModalKey);
         const processLower = String((ticket && ticket.process) || '').toLowerCase().trim();
         const isCadeiaPesquisa = processLower.includes('cadeias de pesquisa');
+        const isFiOutros = processLower.includes('fi outros');
         const restricted = processLower.includes('acessos') || processLower === '28790';
         const allowed = ['CREATE_USER', 'UNLOCK_USER', 'RESET_PASSWORD'];
         const allowedCadeia = ['CRIAR_CADEIA_PESQUISA', 'ALTERAR_CADEIA_PESQUISA', 'ERRO_CADEIA_PESQUISA', 'SEM_CONTEXTO'];
+        const allowedFiOutros = ['COMPENSACAO_CONTAS_OB74', 'SEM_CONTEXTO'];
         const options = window.salsaClassificationMasterOptions.filter(o => {
             if (o.value === current) return true;
+            if (isFiOutros) return allowedFiOutros.includes(o.value);
             if (isCadeiaPesquisa) return allowedCadeia.includes(o.value);
             if (restricted) return allowed.includes(o.value);
-            return !allowedCadeia.includes(o.value);
+            return !allowedCadeia.includes(o.value) && !allowedFiOutros.includes(o.value);
         });
         select.innerHTML = options.map(o => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.text)}</option>`).join('');
         if (current) select.value = current;
@@ -16990,6 +17480,7 @@
         const descriptionInIntent = cleanDescription && String(analysis.intent || '').includes(cleanDescription.slice(0, 40));
         justEl.textContent = (cleanDescription && !descriptionInIntent ? cleanDescription : analysis.justification) || '-';
         applySalsaClassificationOptions(analysis.classification);
+        updateSalsaAgentButtonAppearance(analysis.ticket_key || currentSalsaModalKey, analysis.classification);
         renderSalsaAttachmentCard(analysis);
 
         // Notice banner semantics
@@ -17253,39 +17744,6 @@
             }
         }
 
-        // Next Action
-        document.getElementById('salsa-modal-next-action').textContent = analysis.suggested_next_action || 'Proceder à revisão técnica manual.';
-    }
-
-    async function loadSalsaModalHistory(ticketKey) {
-        const countEl = document.getElementById('salsa-modal-history-count');
-        const listEl = document.getElementById('salsa-modal-history-list');
-        if (!listEl) return;
-
-        try {
-            const res = await fetch(`/api/salsa-it-agent/tickets/${encodeURIComponent(ticketKey)}/history`);
-            if (!res.ok) return;
-            const data = await res.json();
-            const history = data.history || [];
-            if (countEl) countEl.textContent = `${history.length} versão(ões)`;
-
-            if (history.length === 0) {
-                listEl.innerHTML = '<span style="color:#94a3b8; font-style:italic;">Sem histórico prévio.</span>';
-                return;
-            }
-
-            listEl.innerHTML = history.map(h => `
-                <div style="padding:6px 8px; border-bottom:1px solid #f8fafc; display:flex; justify-content:space-between; align-items:center;">
-                    <div>
-                        <span style="font-weight:700; color:#334155; font-family:monospace;">${escapeHtml(h.classification)}</span>
-                        <span style="color:#64748b; margin-left:6px;">(${escapeHtml(h.level)})</span>
-                    </div>
-                    <span style="font-size:11px; color:#94a3b8;">${formatJiraDate(h.created_at)}</span>
-                </div>
-            `).join('');
-        } catch (e) {
-            // Ignore history fetch errors
-        }
     }
 
     loadJobs().then(() => {

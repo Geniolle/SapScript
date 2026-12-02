@@ -15,6 +15,13 @@
 #  - Mantém compatibilidade com o Cockpit (GUI e Web Worker).
 ###################################################################################
 
+
+def _missing_subset_indexes_from_keys(key_rows, extracted_keys):
+    """Devolve apenas os índices Excel cujas chaves T028P ainda não existem no SAP."""
+    extracted = set(extracted_keys or [])
+    return [index for key, indexes in key_rows.items() if key not in extracted for index in indexes]
+
+
 def executar(
     ambiente_cockpit,
     request_ctx,                 # OBRIGATÓRIO para compatibilidade com o cockpit
@@ -23,6 +30,7 @@ def executar(
     caminho_ficheiro=None,
     modo_nao_interativo=False,
     pedir_confirmacao=True,
+    parar_antes_de_gravar=False,
     cliente_sap=None,
     chamado_pelo_main=False,
     nome_pasta=None
@@ -513,46 +521,73 @@ def executar(
                 continue
         return ""
 
+    def _run_rfc_check_bridge(action: str, panam: str) -> dict:
+        import json
+        from pathlib import Path
+        project_root = Path(__file__).resolve().parents[2]
+        rfc_python = project_root / ".venv-rfc" / "Scripts" / "python.exe"
+        if not rfc_python.exists():
+            # Fallback para o python atual se .venv-rfc nao existir
+            rfc_python = Path(sys.executable)
+
+        cmd = [
+            str(rfc_python),
+            "-m",
+            "sap_rfc.otpm_check_cli",
+            "--action",
+            str(action),
+            "--panam",
+            str(panam),
+            "--environment",
+            str(ambiente_cockpit or "DEV").strip().upper(),
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(project_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                check=False,
+                shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            payload = json.loads((res.stdout or "").strip() or "{}")
+            return payload if isinstance(payload, dict) else {}
+        except Exception as exc:
+            return {"ok": False, "exists": None, "message": f"Falha ao invocar bridge RFC ({action}): {exc}"}
+
     def _cadeia_existe_em_tpama(sess, nome_cadeia):
         nome_cadeia = (nome_cadeia or "").strip()[:20]
         if not nome_cadeia:
             return False, "Nome da cadeia vazio.", ""
 
-        # Validação estrita exclusivamente via RFC (READ-ONLY)
-        from sap_rfc.otpm_validation_service import OtpmValidationService, TpamaStatus
-        env_target = str(ambiente_cockpit or "DEV").strip().upper()
-        try:
-            with OtpmValidationService(environment=env_target) as svc:
-                res = svc.check_tpama(nome_cadeia)
-                if res.status == TpamaStatus.EXISTE:
-                    return True, res.message or f"Cadeia '{nome_cadeia}' confirmada na TPAMA (RFC).", ""
-                elif res.status == TpamaStatus.NAO_EXISTE:
-                    return False, res.message or f"Cadeia '{nome_cadeia}' nao encontrada na TPAMA (RFC).", ""
-                else:
-                    return None, f"Erro de validação RFC TPAMA: {res.message}", ""
-        except Exception as e_rfc:
-            return None, f"Falha na comunicação RFC TPAMA: {e_rfc}", ""
+        # Validação estrita via bridge isolada no .venv-rfc
+        bridge = _run_rfc_check_bridge("check_tpama", nome_cadeia)
+        if not bridge.get("ok"):
+            return None, str(bridge.get("message") or "Erro bridge RFC TPAMA"), ""
+        if bridge.get("exists") is True:
+            return True, str(bridge.get("message") or f"Cadeia '{nome_cadeia}' confirmada na TPAMA (RFC)."), ""
+        elif bridge.get("exists") is False:
+            return False, str(bridge.get("message") or f"Cadeia '{nome_cadeia}' nao encontrada na TPAMA (RFC)."), ""
+        return None, str(bridge.get("message") or "Resultado indefinido na TPAMA"), ""
 
     def _t028p_fetch_keys_by_panam(sess, panam):
         panam = safe_value(panam)
         if not panam:
             return None, "PANAM vazio para validacao da T028P.", None, set(), ""
 
-        # Validação estrita exclusivamente via RFC (READ-ONLY)
-        from sap_rfc.otpm_validation_service import OtpmValidationService
-        env_target = str(ambiente_cockpit or "DEV").strip().upper()
-        try:
-            with OtpmValidationService(environment=env_target) as svc:
-                recs, msg_rfc = svc.fetch_t028p_by_panam(panam)
-                if recs is not None:
-                    if not recs:
-                        return False, f"Nenhum registo encontrado na T028P para PANAM='{panam}' (RFC).", 0, set(), ""
-                    extracted_keys = set(rec.key_tuple() for rec in recs)
-                    return True, f"{len(recs)} registo(s) lidos na T028P para PANAM='{panam}' (RFC).", len(recs), extracted_keys, ""
-                else:
-                    return None, f"Erro de validação RFC T028P: {msg_rfc}", None, set(), ""
-        except Exception as e_rfc:
-            return None, f"Falha na comunicação RFC T028P: {e_rfc}", None, set(), ""
+        # Validação estrita via bridge isolada no .venv-rfc
+        bridge = _run_rfc_check_bridge("fetch_t028p", panam)
+        if not bridge.get("ok"):
+            return None, str(bridge.get("message") or "Erro bridge RFC T028P"), None, set(), ""
+        keys = set(tuple(k) for k in bridge.get("keys", []))
+        count = int(bridge.get("count", 0))
+        if not bridge.get("exists"):
+            return False, f"Nenhum registo encontrado na T028P para PANAM='{panam}' (RFC).", 0, set(), ""
+        return True, f"{count} registo(s) lidos na T028P para PANAM='{panam}' (RFC).", count, keys, ""
 
     def _validar_cadeia_na_tpama(sess, nome_cadeia, tentativas=3, pausa=1.0):
         ultima_msg = ""
@@ -834,11 +869,15 @@ def executar(
         screenshot_path = ""
 
         try:
-            print(f"  |- A validar existencia de '{nome_cadeia_limite}' na TPAMA (SE16H)...")
+            print(f"  |- A validar existencia de '{nome_cadeia_limite}' na TPAMA (RFC)...")
             existe_tpama, msg_tpama, scr_val = _cadeia_existe_em_tpama(sess, nome_cadeia_limite)
             if existe_tpama is True:
                 msg = msg_tpama or f"Cadeia '{nome_cadeia_limite}' ja existe na TPAMA."
                 registro_fase1[nome_cadeia] = {"status": "Já existia", "msg": msg, "screenshot": scr_val}
+                return {"ok": True, "msg": msg}
+            if parar_antes_de_gravar:
+                msg = "SIMULACAO: criacao TPAMA ignorada; apenas T028P sera preparada para revisao."
+                registro_fase1[nome_cadeia] = {"status": "Simulação", "msg": msg, "screenshot": ""}
                 return {"ok": True, "msg": msg}
             if existe_tpama is None:
                 print(f"  |- Aviso: validacao TPAMA indisponivel ({msg_tpama}). Vou seguir com a criacao.")
@@ -939,7 +978,7 @@ def executar(
                 return {"ok": False, "msg": msg}
 
             msg_criacao = sb or f"Cadeia '{nome_cadeia_limite}' criada com sucesso."
-            print("  |- A validar criacao na TPAMA (SE16H)...")
+            print("  |- A validar criacao na TPAMA (RFC)...")
             validada, msg_validacao = _validar_cadeia_na_tpama(sess, nome_cadeia_limite, tentativas=4, pausa=1.0)
             if not validada:
                 msg = f"Criacao executada, mas sem confirmacao na TPAMA. Criacao SAP='{msg_criacao}' | Validacao='{msg_validacao}'"
@@ -1027,50 +1066,39 @@ def executar(
         )
 
     def _subset_exists_in_t028p(session, subset):
+        if parar_antes_de_gravar:
+            return False, "SIMULACAO: validacao RFC externa ja concluida; lote nao sera gravado.", [], list(subset.index)
         expected_by_panam = {}
-        for _, row in subset.iterrows():
+        for subset_index, row in subset.iterrows():
             key = _row_t028p_key(row)
             panam = key.get("PANAM", "")
-            key_tuple = tuple(
-                key.get(k, "")
-                for k in ("BUKRS", "HBKID", "HKTID", "VGEXT", "VOZPM", "PANAM", "TARGFI", "PREFIX")
+            key_tuple = _norm_key_tuple(
+                [key.get(k, "") for k in ("BUKRS", "HBKID", "HKTID", "VGEXT", "VOZPM", "PANAM", "TARGFI", "PREFIX")]
             )
             if not panam:
                 continue
-            expected_by_panam.setdefault(panam, set()).add(key_tuple)
+            expected_by_panam.setdefault(panam, {}).setdefault(key_tuple, []).append(subset_index)
 
         if not expected_by_panam:
-            return False, "Nao foi possivel resolver PANAM para validacao na T028P.", []
+            return False, "Nao foi possivel resolver PANAM para validacao na T028P.", [], []
 
         missing = []
+        missing_subset_indexes = []
         details = []
         total_expected = 0
         screenshots = []
-        for panam, keys in expected_by_panam.items():
-            expected_set = set(
-                _norm_key_tuple(
-                    [
-                        k[0],  # BUKRS
-                        k[1],  # HBKID
-                        k[2],  # HKTID
-                        k[3],  # VGEXT
-                        k[4],  # VOZPM
-                        k[5],  # PANAM
-                        k[6],  # TARGFI
-                        k[7],  # PREFIX
-                    ]
-                )
-                for k in keys
-            )
+        for panam, key_rows in expected_by_panam.items():
+            expected_set = set(key_rows)
             expected_count = len(expected_set)
             total_expected += expected_count
             exists, msg, qtd, extracted, scr = _t028p_fetch_keys_by_panam(session, panam)
             if exists is None:
-                return None, msg or f"Validacao T028P indisponivel para PANAM={panam}.", []
+                return None, msg or f"Validacao T028P indisponivel para PANAM={panam}.", [], []
             if scr:
                 screenshots.append(scr)
             if not exists:
                 missing.append(f"PANAM={panam} (esperado>={expected_count})")
+                missing_subset_indexes.extend(index for indexes in key_rows.values() for index in indexes)
                 details.append(f"{panam}: esperado={expected_count} encontrado=0")
                 continue
 
@@ -1078,24 +1106,26 @@ def executar(
                 missing_keys = [item for item in expected_set if item not in extracted]
                 if missing_keys:
                     missing.append(f"PANAM={panam} (faltam {len(missing_keys)} chave(s))")
+                    missing_subset_indexes.extend(_missing_subset_indexes_from_keys(key_rows, extracted))
                 details.append(
                     f"{panam}: esperado={expected_count} encontrado={len(extracted)}"
                 )
             else:
                 if qtd is not None and int(qtd) < int(expected_count):
                     missing.append(f"PANAM={panam} (esperado>={expected_count}, encontrado={qtd})")
+                    missing_subset_indexes.extend(index for indexes in key_rows.values() for index in indexes)
                 details.append(f"{panam}: esperado>={expected_count} encontrado={qtd if qtd is not None else '?'}")
 
         if missing:
             preview = "; ".join(missing[:3])
-            return False, f"Entradas nao encontradas na T028P ({len(missing)}): {preview}", screenshots
+            return False, f"Entradas nao encontradas na T028P ({len(missing)}): {preview}", screenshots, missing_subset_indexes
 
-        return True, f"Validacao T028P por PANAM concluida ({total_expected} entrada(s) esperadas). " + "; ".join(details[:3]), screenshots
+        return True, f"Validacao T028P por PANAM concluida ({total_expected} entrada(s) esperadas). " + "; ".join(details[:3]), screenshots, []
 
     def _confirm_subset_in_t028p(sess, subset, tentativas=4, pausa=1.0):
         last_msg = ""
         for _ in range(max(1, int(tentativas))):
-            exists, msg, scrs = _subset_exists_in_t028p(sess, subset)
+            exists, msg, scrs, _missing_indexes = _subset_exists_in_t028p(sess, subset)
             last_msg = msg or last_msg
             if exists is True:
                 return True, msg or "Subconjunto confirmado na T028P.", scrs
@@ -1325,8 +1355,8 @@ def executar(
         subset = df_final[df_final[C_NOME] == funcao]
         print(f"\n▶ A atribuir função '{funcao}' ({len(subset)} linha(s))")
 
-        print("  |- A validar existencia na T028P (SE16H)...")
-        pre_exists, pre_msg, pre_scrs = _subset_exists_in_t028p(session, subset)
+        print("  |- A validar existencia na T028P (RFC)...")
+        pre_exists, pre_msg, pre_scrs, missing_subset_indexes = _subset_exists_in_t028p(session, subset)
         if pre_exists is True:
             msg_done = pre_msg or "Entradas ja existem na T028P."
             df.loc[subset["index"], "STATUS"] = "CONCLUIDO"
@@ -1341,7 +1371,25 @@ def executar(
             }
             continue
         if pre_exists is None:
-            print(f"  |- Aviso: validacao inicial T028P indisponivel ({pre_msg}). Vou seguir com o lancamento.")
+            msg_error = pre_msg or "Validacao inicial T028P indisponivel; atribuicao bloqueada por seguranca."
+            df.loc[subset["index"], "STATUS"] = "ERRO_VALIDACAO"
+            df.loc[subset["index"], "MSG"] = msg_error
+            print(f"  |- ERRO: {msg_error}")
+            continue
+
+        if not missing_subset_indexes:
+            msg_error = "Validacao T028P indicou faltas, mas nao identificou as linhas; atribuicao bloqueada por seguranca."
+            df.loc[subset["index"], "STATUS"] = "ERRO_VALIDACAO"
+            df.loc[subset["index"], "MSG"] = msg_error
+            print(f"  |- ERRO: {msg_error}")
+            continue
+
+        existing_subset = subset.drop(index=missing_subset_indexes)
+        if not existing_subset.empty:
+            df.loc[existing_subset["index"], "STATUS"] = "CONCLUIDO"
+            df.loc[existing_subset["index"], "MSG"] = "Atribuicao ja existente na T028P; linha ignorada."
+        subset = subset.loc[missing_subset_indexes].copy()
+        print(f"  |- {len(subset)} atribuicao(oes) em falta; linhas existentes foram ignoradas.")
 
         if not request_number:
             print("  |- Sem request no contexto. A criar request automaticamente...")
@@ -1388,13 +1436,22 @@ def executar(
             if err:
                 raise RuntimeError(f"Erro de validacao do lote '{funcao}': {err}")
 
+            if parar_antes_de_gravar:
+                print("  |- SIMULACAO: dados preenchidos e validados. Guardar nao foi acionado.")
+                return {
+                    "ok": True,
+                    "status": "READY_FOR_REVIEW",
+                    "message": "T028P preenchida e validada no SAP GUI, sem gravar.",
+                    "rows": total_linhas_lote,
+                }
+
             # Grava + TRKORR
             session.findById("wnd[0]/tbar[0]/btn[11]").press()
             session.findById("wnd[1]/usr/ctxtKO008-TRKORR").text = request_number
             session.findById("wnd[1]/tbar[0]/btn[0]").press()
 
             msg_gravacao = session.findById("wnd[0]/sbar").Text.strip()
-            print("  |- A validar gravacao na T028P (SE16H)...")
+            print("  |- A validar gravacao na T028P (RFC)...")
             validado, msg_validacao, scrs_val = _confirm_subset_in_t028p(session, subset, tentativas=4, pausa=1.0)
             if not validado:
                 raise RuntimeError(f"Lancamento executado sem confirmacao na T028P. Gravacao SAP='{msg_gravacao}' | Validacao='{msg_validacao}'")
@@ -1602,7 +1659,7 @@ def executar(
                             body_text(f"Evidência do lote preenchido e validação de consistência no SAP:", bold_prefix="Evidência Visual: ", italic=True)
                             insert_image(scr, f"{label_print} das regras da cadeia {grp_nome} no ecrã do SAP.")
                         
-                        body_text(f"Confirmação física na tabela T028P através da SE16H: {info_a['msg']} (Estado: {info_a['status']})", bold_prefix="• ")
+                        body_text(f"Confirmação física na tabela T028P através de RFC: {info_a['msg']} (Estado: {info_a['status']})", bold_prefix="• ")
                         sel.TypeParagraph()
                 else:
                     body_text("Nenhuma atribuição foi realizada nesta execução.", italic=True)
