@@ -2654,23 +2654,7 @@ def executar_atribuicao_transacao(
 
     if sugestao_role:
         single_role_escolhida = sugestao_role
-        print(f"  {CLR_G}Função Individual recomendada:{CLR_RST} {CLR_Y}{single_role_escolhida}{CLR_RST}")
-        print(f"  [ENTER] Aceitar '{single_role_escolhida}' | [M] Alterar | [P] Pular | [0] Sair")
-        sel_r = input(f"  Opção [ENTER/M/P/0]: ").strip().upper()
-        if sel_r in ("0", "SAIR", "EXIT", "Q", "QUIT"):
-            print("Operação cancelada pelo utilizador.")
-            return "EXIT"
-        if sel_r in ("P", "PULAR", "SKIP"):
-            print(f"Transação {tcode_escolhido} ignorada; pulando para a próxima...")
-            return "SKIP"
-        if sel_r == "M":
-            print("  (Introduza o nome da Função Individual, ou [P] para pular, [0] para sair)")
-            val_m = input("  Introduza o nome da Função Individual (Z_...): ").strip().upper()
-            if val_m in ("0", "SAIR", "EXIT", "Q", "QUIT"):
-                return "EXIT"
-            if not val_m or val_m in ("P", "PULAR", "SKIP"):
-                return "SKIP"
-            single_role_escolhida = val_m
+        print(f"  {CLR_G}Função Individual selecionada:{CLR_RST} {CLR_Y}{single_role_escolhida}{CLR_RST}")
     else:
         if roles_previamente_encontradas is not None:
             roles_proposta = roles_previamente_encontradas
