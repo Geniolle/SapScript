@@ -200,6 +200,9 @@ app = FastAPI(title="SAP Script Web", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="web_api/static"), name="static")
 templates = Jinja2Templates(directory="web_api/templates")
 
+from web_api.sap_debug_routes import router as sap_debug_router
+app.include_router(sap_debug_router)
+
 
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon() -> FileResponse:

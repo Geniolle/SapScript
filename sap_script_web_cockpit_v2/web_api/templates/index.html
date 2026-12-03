@@ -1084,6 +1084,10 @@
           </span>
           <span class="nav-item-text">Agente Salsa IT</span>
         </a>
+        <a class="nav-item" id="nav-item-sap-debugger" onclick="switchView('sap-debugger')" title="SAP AI Debugger">
+          <span class="nav-item-icon" aria-hidden="true">🪲</span>
+          <span class="nav-item-text">SAP AI Debugger</span>
+        </a>
         <a class="nav-item" id="nav-item-jira-dashboard" onclick="switchView('jira-dashboard')" title="Dashboard">
           <span class="nav-item-icon">📊</span>
           <span class="nav-item-text">Dashboard</span>
@@ -1962,6 +1966,95 @@
         </div>
       </div>
 
+      <!-- SAP AI Debugger View (Phase 6/7) -->
+      <div id="view-sap-debugger" style="display: none; flex: 1; min-height: 0; overflow-y: auto; flex-direction: column; gap: 16px; padding-bottom: 24px;">
+        <div class="card" style="padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+          <div id="sap-dbg-auth-status" style="font-size: 12px; color: var(--text-secondary);">Sessão não autenticada. Inicie sessão com credenciais individuais para consultar ou aprovar investigações.</div>
+          <div id="sap-dbg-auth-form" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <input type="text" id="sap-dbg-login-user" placeholder="Utilizador (ex: CSILVA)" style="padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 12px; width: 150px;">
+            <input type="password" id="sap-dbg-login-secret" placeholder="Credencial individual" style="padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 12px; width: 170px;">
+            <button type="button" class="btn btn-primary" onclick="window.sapDbgLogin && window.sapDbgLogin()">Iniciar Sessão</button>
+            <button type="button" id="sap-dbg-logout-btn" class="btn btn-secondary" style="display:none;" onclick="window.sapDbgLogout && window.sapDbgLogout()">Terminar Sessão</button>
+          </div>
+        </div>
+        <div class="card" style="padding: 18px; display: flex; flex-direction: column; gap: 14px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+            <div>
+              <h3 style="margin: 0; font-size: 1.05rem; font-weight: 700;">SAP AI Debugger — Monitorização Operacional</h3>
+              <p style="margin: 2px 0 0; font-size: 12px; color: var(--text-secondary);">Investigações persistentes, aprovações humanas independentes (PRD bloqueado), locks exclusivos e auditoria.</p>
+            </div>
+            <button type="button" class="btn btn-secondary" onclick="window.refreshSapDebuggerAll && window.refreshSapDebuggerAll()">↻ Atualizar</button>
+          </div>
+          <div id="sap-dbg-kpis" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px;"></div>
+        </div>
+
+        <div class="card" style="padding: 18px; display: flex; flex-direction: column; gap: 12px;">
+          <h4 style="margin: 0; font-size: 0.95rem; font-weight: 700;">Nova Investigação SAP</h4>
+          <div style="display: grid; grid-template-columns: 2fr 110px 120px 110px auto; gap: 10px; align-items: center;">
+            <input type="text" id="sap-dbg-new-desc" placeholder="Descreva o erro ou problema SAP (ex.: Erro F5 201 na FB60 em QAD)..." style="padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 13px;">
+            <select id="sap-dbg-new-system" style="padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 13px;">
+              <option value="DEV">DEV</option>
+              <option value="QAD">QAD</option>
+            </select>
+            <input type="text" id="sap-dbg-new-msg-class" placeholder="Classe (ex: F5)" style="padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 13px;">
+            <input type="text" id="sap-dbg-new-msg-num" placeholder="Nº (ex: 201)" style="padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 13px;">
+            <button type="button" class="btn btn-primary" onclick="window.sapDbgCreateInvestigation && window.sapDbgCreateInvestigation()">+ Criar</button>
+          </div>
+        </div>
+
+        <div class="card" style="padding: 18px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+            <select id="sap-dbg-filter-system" onchange="window.refreshSapDebuggerAll && window.refreshSapDebuggerAll()" style="padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 12px;">
+              <option value="">Todos os sistemas</option>
+              <option value="DEV">DEV</option>
+              <option value="QAD">QAD</option>
+              <option value="PRD">PRD (Read-Only)</option>
+            </select>
+            <select id="sap-dbg-filter-state" onchange="window.refreshSapDebuggerAll && window.refreshSapDebuggerAll()" style="padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 12px;">
+              <option value="">Todos os estados</option>
+              <option value="CREATED">CREATED</option>
+              <option value="AWAITING_APPROVAL">AWAITING_APPROVAL</option>
+              <option value="DEBUGGING">DEBUGGING</option>
+              <option value="COMPLETED">COMPLETED</option>
+              <option value="INCONCLUSIVE">INCONCLUSIVE</option>
+              <option value="CLEANUP_REQUIRED">CLEANUP_REQUIRED</option>
+              <option value="FAILED">FAILED</option>
+              <option value="CANCELLED">CANCELLED</option>
+            </select>
+            <input type="text" id="sap-dbg-filter-module" placeholder="Módulo (FI, CO, AA...)" oninput="window.refreshSapDebuggerAll && window.refreshSapDebuggerAll()" style="padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 12px; width: 150px;">
+            <input type="text" id="sap-dbg-filter-id" placeholder="ID investigação..." oninput="window.refreshSapDebuggerAll && window.refreshSapDebuggerAll()" style="padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-color); font-size: 12px; width: 180px;">
+          </div>
+          <div style="overflow-x: auto; border: 1px solid var(--border-color); border-radius: 10px;">
+            <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 13px;">
+              <thead>
+                <tr style="background: rgba(0,0,0,0.03); border-bottom: 1px solid var(--border-color);">
+                  <th style="padding: 10px 12px;">ID</th>
+                  <th style="padding: 10px 12px;">Sistema</th>
+                  <th style="padding: 10px 12px;">Módulo</th>
+                  <th style="padding: 10px 12px;">Estado</th>
+                  <th style="padding: 10px 12px;">Problema</th>
+                  <th style="padding: 10px 12px;">Atualização</th>
+                </tr>
+              </thead>
+              <tbody id="sap-dbg-list-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="sap-dbg-detail-panel" class="card" style="display: none; padding: 18px;"></div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
+          <div class="card" style="padding: 16px;">
+            <h4 style="margin: 0 0 10px; font-size: 0.9rem; font-weight: 700;">Locks de Sessão Ativos / Limpeza</h4>
+            <div id="sap-dbg-locks-box" style="font-size: 12px; color: var(--text-secondary);">Sem locks registados.</div>
+          </div>
+          <div class="card" style="padding: 16px;">
+            <h4 style="margin: 0 0 10px; font-size: 0.9rem; font-weight: 700;">Auditoria Recente</h4>
+            <div id="sap-dbg-audit-box" style="font-size: 12px; color: var(--text-secondary); max-height: 220px; overflow-y: auto;">Sem eventos registados.</div>
+          </div>
+        </div>
+      </div>
+
       <!-- Histórico View -->
 
       <div id="view-historico" style="display: none;">
@@ -2194,6 +2287,7 @@
   </script>
   <script src="/static/js/cockpit.core.js?v=p5k"></script>
   <script src="/static/js/cockpit.agent.js?v=salsa_v72"></script>
+  <script src="/static/js/cockpit.debugger.js?v=1"></script>
 
   <!-- ══ Modal: Criar/Editar Regra de Contexto ══ -->
   <div id="def-rule-modal" style="display:none; position:fixed; inset:0; z-index:10000; display:none; align-items:center; justify-content:center; background:rgba(0,0,0,0.55); backdrop-filter:blur(4px);">

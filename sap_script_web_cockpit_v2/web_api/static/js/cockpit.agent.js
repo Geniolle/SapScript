@@ -13487,6 +13487,8 @@
         // 2. Set active class and toggle views
         const visaoGeralView = document.getElementById('view-visao-geral');
         const agentSalsaItView = document.getElementById('view-agent-salsa-it');
+        const sapDebuggerView = document.getElementById('view-sap-debugger');
+        if (sapDebuggerView) sapDebuggerView.style.display = 'none';
         const jiraView = document.getElementById('view-jira');
         const historicoView = document.getElementById('view-historico');
         const headerTitle = document.querySelector('.top-header .header-titles h2');
@@ -13592,6 +13594,28 @@
             if (refreshBtn) refreshBtn.style.display = 'none';
             if (newJobBtn) newJobBtn.style.display = 'none';
             asiInitChat();
+        } else if (viewName === 'sap-debugger') {
+            const navItem = document.getElementById('nav-item-sap-debugger');
+            if (navItem) navItem.classList.add('active');
+            visaoGeralView.style.display = 'none';
+            jiraView.style.display = 'none';
+            if (agentSalsaItView) agentSalsaItView.style.display = 'none';
+            if (historicoView) historicoView.style.display = 'none';
+            const dashView = document.getElementById('view-jira-dashboard');
+            if (dashView) dashView.style.display = 'none';
+            const twrapper = document.getElementById('view-jira-tickets-wrapper');
+            if (twrapper) twrapper.style.display = 'none';
+            const defView = document.getElementById('view-definicoes');
+            if (defView) defView.style.display = 'none';
+            if (sapDebuggerView) sapDebuggerView.style.display = 'flex';
+            if (headerTitle) headerTitle.textContent = 'SAP AI Debugger';
+            if (headerSub) headerSub.textContent = 'Investigações autónomas, aprovações humanas e auditoria SAP.';
+            if (jiraSyncWrapper) jiraSyncWrapper.style.display = 'none';
+            if (refreshBtn) refreshBtn.style.display = 'none';
+            if (newJobBtn) newJobBtn.style.display = 'none';
+            if (typeof window.refreshSapDebuggerAll === 'function') {
+                window.refreshSapDebuggerAll();
+            }
         }
     }
 
