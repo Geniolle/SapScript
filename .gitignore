@@ -52,3 +52,6 @@ scratch/
 S4H_Perfis de autorização.xlsx
 
 
+
+# CodeGraph index (local, regenerable)
+.codegraph/
