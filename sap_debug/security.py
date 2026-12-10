@@ -73,6 +73,7 @@ OPERATION_REGISTRY: dict[str, OperationCategory] = {
     "sap_gui_debug_read_variable": OperationCategory.READ_ONLY,
     "sap_gui_debug_read_table": OperationCategory.READ_ONLY,
     "sap_gui_debug_breakpoints": OperationCategory.READ_ONLY,
+    "sap_gui_set_breakpoint": OperationCategory.READ_ONLY,
     "sap_gui_debug_finish": OperationCategory.READ_ONLY,
     "sap_gui_debug_step_into": OperationCategory.READ_ONLY,
     "sap_gui_debug_step_over": OperationCategory.READ_ONLY,

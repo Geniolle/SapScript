@@ -391,6 +391,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         {},
     ),
     _tool_spec(
+        "sap_gui_set_breakpoint",
+        "Set or toggle a Session Breakpoint in SE38 (Display mode only) on DEV/QAD for CSILVA. Permanently blocked in PRD.",
+        {
+            "program_name": {"type": "string"},
+            "line_number": {"type": "integer", "minimum": 1},
+            "session_key": {"type": "string"},
+        },
+        required=["program_name", "line_number"],
+    ),
+    _tool_spec(
         "sap_gui_debug_finish",
         "Release local SAP GUI debugger interaction cleanly without closing the SAP GUI window or altering breakpoints.",
         {},
@@ -527,6 +537,7 @@ class SapDebugMcpServer:
             "sap_gui_debug_step_out": self._h_gui_debug_step_out,
             "sap_gui_debug_continue": self._h_gui_debug_continue,
             "sap_gui_debug_breakpoints": self._h_gui_debug_breakpoints,
+            "sap_gui_set_breakpoint": self._h_gui_set_breakpoint,
             "sap_gui_debug_finish": self._h_gui_debug_finish,
             "sap_investigate_error": self._h_analyze_error,
             "sap_generate_diagnosis": self._h_generate_report,
@@ -974,6 +985,13 @@ class SapDebugMcpServer:
 
     def _h_gui_debug_breakpoints(self, args: dict[str, Any]) -> dict[str, Any]:
         return self.gui_debugger.list_session_breakpoints()
+
+    def _h_gui_set_breakpoint(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self.gui_debugger.set_session_breakpoint(
+            program_name=args["program_name"],
+            line_number=int(args["line_number"]),
+            session_key=args.get("session_key"),
+        )
 
     def _h_gui_debug_finish(self, args: dict[str, Any]) -> dict[str, Any]:
         return self.gui_debugger.finish_session()

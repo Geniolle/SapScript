@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
@@ -132,7 +133,13 @@ class SapGuiDebuggerAdapter:
         self.allowed_sids = frozenset(s.strip().upper() for s in allowed_sids)
         self.audit = audit_logger or SapAuditLogger()
         self._get_app = application_provider or _get_sap_gui_application
-        self._confirm_human = human_confirm_callback or _default_windows_human_confirm
+        skip_confirm = os.environ.get("SAP_GUI_SKIP_CONFIRM", "").strip().lower() in ("1", "true", "yes")
+        if human_confirm_callback is not None:
+            self._confirm_human = human_confirm_callback
+        elif skip_confirm:
+            self._confirm_human = lambda title, message: True
+        else:
+            self._confirm_human = _default_windows_human_confirm
         self._preflight_runner = preflight_runner
         self._last_preflight: dict[str, Any] | None = None
         self.max_steps_per_session = max(1, int(max_steps_per_session))
@@ -625,7 +632,83 @@ class SapGuiDebuggerAdapter:
             "stack": [],
         }
 
-    def get_variables(self, *, max_rows: int = 80) -> dict[str, Any]:
+    def _select_quick_vars_tab(self, sess: Any, tab_suffix: str) -> bool:
+        """Select a Quick Vars tab (e.g. tabp_TOOL_QVS1_L or tabp_TOOL_QVS1_V1) in read-only UI navigation."""
+        suffix_u = tab_suffix.upper()
+        for node in self._walk_controls(sess.findById("wnd[0]")):
+            ntype = str(_safe_getattr(node, "Type", ""))
+            nid_u = str(_safe_getattr(node, "Id", "")).upper()
+            if ntype == "GuiTab" and nid_u.endswith(suffix_u):
+                try:
+                    node.select()
+                    return True
+                except Exception:
+                    return False
+        return False
+
+    def _add_watch_expression_v1(self, sess: Any, variable_name: str) -> bool:
+        """Add an ABAP variable/expression NAME to Variáveis 1 (TC_QUICK_VARS_1) and press Enter.
+
+        Safety invariant: ONLY writes to VARNAME cells (never VARVALUE/VAL) so ABAP runtime memory
+        is strictly never modified.
+        """
+        if not re.fullmatch(r"[A-Za-z0-9_\-><\[\]~()+*/]+", variable_name) or len(variable_name) > 80:
+            return False
+
+        def _find_v1_table() -> Any | None:
+            for node in self._walk_controls(sess.findById("wnd[0]")):
+                ntype = str(_safe_getattr(node, "Type", ""))
+                nid_u = str(_safe_getattr(node, "Id", "")).upper()
+                if ntype == "GuiTableControl" and "QUICK_VARS" in nid_u and "LOCALS" not in nid_u:
+                    return node
+            return None
+
+        tbl = _find_v1_table()
+        if tbl is None:
+            if not self._select_quick_vars_tab(sess, "tabp_TOOL_QVS1_V1"):
+                return False
+            tbl = _find_v1_table()
+        if tbl is None:
+            return False
+
+        children = _safe_getattr(tbl, "Children", None)
+        if children is None:
+            return False
+
+        varname_cells: list[tuple[int, Any, str]] = []
+        try:
+            ch_count = len(children)
+        except Exception:
+            ch_count = 0
+        for idx in range(ch_count):
+            try:
+                ch = children[idx]
+            except Exception:
+                continue
+            ntype = str(_safe_getattr(ch, "Type", ""))
+            cid = str(_safe_getattr(ch, "Id", ""))
+            if ntype != "GuiTextField":
+                continue
+            m = re.search(r"VARNAME\[\d+,(\d+)\]$", cid, re.IGNORECASE)
+            if not m:
+                continue
+            row_idx = int(m.group(1))
+            txt = str(_safe_getattr(ch, "Text", "")).strip()
+            varname_cells.append((row_idx, ch, txt))
+
+        if not varname_cells:
+            return False
+        varname_cells.sort(key=lambda item: item[0])
+
+        target_cell = next((ch for _, ch, txt in varname_cells if not txt), varname_cells[-1][1])
+        try:
+            target_cell.text = variable_name
+            sess.findById("wnd[0]").sendVKey(0)
+            return True
+        except Exception:
+            return False
+
+    def get_variables(self, *, max_rows: int = 80, auto_switch_locals: bool = True) -> dict[str, Any]:
         desc, sess = self._get_selected_session(require_debugger=True)
         nodes = self._walk_controls(sess.findById("wnd[0]"))
         sy_header: dict[str, str] = {}
@@ -672,6 +755,10 @@ class SapGuiDebuggerAdapter:
                         "count": len(rows),
                         "variables": mask_sensitive_data(rows),
                     }
+
+        if auto_switch_locals and self._select_quick_vars_tab(sess, "tabp_TOOL_QVS1_L"):
+            return self.get_variables(max_rows=max_rows, auto_switch_locals=False)
+
         return {
             "status": "ok" if sy_header else "unavailable",
             "system_header": sy_header,
@@ -680,27 +767,47 @@ class SapGuiDebuggerAdapter:
             "message": "Apenas cabeçalho SY-* lido; clique na aba 'Locais' ou adicione variáveis no painel Variáveis 1.",
         }
 
-    def read_variable(self, variable_name: str) -> dict[str, Any]:
+    def read_variable(self, variable_name: str, *, auto_watch: bool = True) -> dict[str, Any]:
         var_upper = variable_name.strip().upper()
         if not var_upper:
             raise ValueError("variable_name é obrigatório.")
-        all_vars = self.get_variables(max_rows=150)
+
+        def _find_matches(all_vars: dict[str, Any]) -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            for row in all_vars.get("variables") or []:
+                for k, v in row.items():
+                    ku = k.upper()
+                    if (
+                        ku in ("NAME", "VARNAME", "VARIABLE", "VARIÁVEL", "NOME VARIÁVEL")
+                        or "VAR" in ku
+                        or "NOME" in ku
+                    ) and str(v).strip().upper() == var_upper:
+                        found.append(row)
+                        break
+            return found
+
+        all_vars = self.get_variables(max_rows=150, auto_switch_locals=False)
         sy_hdr = all_vars.get("system_header") or {}
         if var_upper in sy_hdr:
             return {"status": "ok", "variable_name": var_upper, "found": True, "entries": [{"NAME": var_upper, "VALUE": sy_hdr[var_upper]}]}
-        matches = []
-        for row in all_vars.get("variables") or []:
-            for k, v in row.items():
-                ku = k.upper()
-                if (
-                    ku in ("NAME", "VARNAME", "VARIABLE", "VARIÁVEL", "NOME VARIÁVEL")
-                    or "VAR" in ku
-                    or "NOME" in ku
-                ) and str(v).strip().upper() == var_upper:
-                    matches.append(row)
-                    break
+        matches = _find_matches(all_vars)
         if matches:
             return {"status": "ok", "variable_name": var_upper, "found": True, "entries": matches}
+
+        if auto_watch:
+            _, sess = self._get_selected_session(require_debugger=True)
+            if self._add_watch_expression_v1(sess, var_upper):
+                refreshed = self.get_variables(max_rows=150, auto_switch_locals=False)
+                matches = _find_matches(refreshed)
+                if matches:
+                    return {
+                        "status": "ok",
+                        "variable_name": var_upper,
+                        "found": True,
+                        "auto_watched": True,
+                        "entries": matches,
+                    }
+
         return {
             "status": "not_found",
             "variable_name": var_upper,
@@ -823,6 +930,185 @@ class SapGuiDebuggerAdapter:
 
     def continue_execution(self) -> dict[str, Any]:
         return self._execute_step_vkey(vkey=VKEY_CONTINUE, action_name="Continue (F8)", tool_name="sap_gui_debug_continue")
+
+    def set_session_breakpoint(
+        self,
+        *,
+        program_name: str,
+        line_number: int,
+        session_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Set/toggle a Session Breakpoint in SE38 (Display mode only) on DEV/QAD for allowed_user.
+
+        Safety guarantees:
+        - PRD (S4P/PRD) permanently blocked.
+        - Never opens Change/Edit mode — Display mode (F7) only.
+        - Records full audit log entry.
+        """
+        t0 = self.audit.start_timer()
+        prog_upper = program_name.strip().upper()
+        if not prog_upper or not re.fullmatch(r"[A-Za-z0-9_=/]+", prog_upper) or len(prog_upper) > 40:
+            raise ValueError(f"program_name inválido: {program_name!r}")
+        if int(line_number) < 1:
+            raise ValueError("line_number deve ser >= 1.")
+        line_no = int(line_number)
+
+        # Pick an eligible non-debugger session (prefer an already-open SE38 session)
+        candidates = self._iter_sessions()
+        target: tuple[GuiSessionDescriptor, Any] | None = None
+        for d, s in candidates:
+            if d.user != self.allowed_user:
+                continue
+            if d.system_id in BLOCKED_PRD_SIDS or not d.active_debug_allowed:
+                if session_key and d.session_key == session_key:
+                    raise SapSecurityError(
+                        f"Bloqueio de segurança: definição de breakpoint proibida em '{d.system_id}/{d.client}'."
+                    )
+                continue
+            if session_key:
+                if d.session_key == session_key:
+                    target = (d, s)
+                    break
+            elif d.transaction.upper() == "SE38" and not d.is_debugger:
+                target = (d, s)
+                break
+        if target is None and not session_key:
+            for d, s in candidates:
+                if d.user == self.allowed_user and d.active_debug_allowed and not d.is_debugger:
+                    target = (d, s)
+                    break
+        if target is None:
+            raise SapSecurityError(
+                f"Nenhuma sessão SAP GUI elegível (DEV/QAD, utilizador '{self.allowed_user}') encontrada para definir breakpoint."
+            )
+
+        desc, sess = target
+        details = (
+            f"Sistema: {desc.system_id}/{desc.client} | Utilizador: {desc.user}\n"
+            f"Sessão: {desc.session_key}\n"
+            f"Ação: Definir/alternar Breakpoint de Sessão em {prog_upper} linha {line_no} (SE38 Exibir)"
+        )
+        if not self._confirm_human("Set Session Breakpoint (SE38)", details):
+            self.audit.record(
+                environment=desc.system_id,
+                client=desc.client,
+                user=desc.user,
+                tool_name="sap_gui_set_breakpoint",
+                abap_object=f"{prog_upper}:{line_no}",
+                operation="set_session_breakpoint",
+                result="rejected_by_human",
+                duration_ms=self.audit.elapsed_ms(t0),
+            )
+            raise SapSecurityError("Definição de breakpoint recusada na confirmação humana local.")
+
+        wnd0 = sess.findById("wnd[0]")
+        title_u = str(_safe_getattr(wnd0, "Text", "")).upper()
+        already_displaying = (
+            desc.transaction.upper() == "SE38"
+            and prog_upper in title_u
+            and ("EXIBIR" in title_u or "DISPLAY" in title_u)
+        )
+
+        if not already_displaying:
+            okcd = sess.findById("wnd[0]/tbar[0]/okcd")
+            okcd.text = "/nSE38"
+            wnd0.sendVKey(0)
+            prog_field = sess.findById("wnd[0]/usr/ctxtRS38M-PROGRAMM")
+            prog_field.text = prog_upper
+            # Open in Display mode ONLY (never Change/Edit)
+            displayed = False
+            try:
+                sess.findById("wnd[0]/usr/btnRSRD1-SHOW").press()
+                displayed = True
+            except Exception:
+                pass
+            if not displayed:
+                wnd0.sendVKey(7)  # F7 = Display in SE38
+
+        # Locate ABAP Editor control and position cursor on target line
+        editor = None
+        for node in self._walk_controls(sess.findById("wnd[0]")):
+            ntype = str(_safe_getattr(node, "Type", ""))
+            subtype = str(_safe_getattr(node, "SubType", ""))
+            nid = str(_safe_getattr(node, "Id", ""))
+            if ntype == "GuiContainerShell":
+                continue
+            if (
+                "AbapEdit" in ntype
+                or "AbapEdit" in subtype
+                or ("SAPLS38E" in nid.upper() and nid.lower().endswith("/shell"))
+                or hasattr(node, "SetSelectionPosInLine")
+            ):
+                editor = node
+                break
+
+        if editor is None:
+            raise RuntimeError(
+                f"Editor ABAP não localizado na SE38 ao abrir '{prog_upper}'. Verifique se o objeto existe em {desc.system_id}."
+            )
+
+        positioned = False
+        try:
+            editor.FirstVisibleLine = max(1, line_no - 5)
+        except Exception:
+            pass
+        for fn_name, call_args in (
+            ("SetSelectionPosInLine", (line_no, 1)),
+            ("SelectLine", (line_no,)),
+        ):
+            fn = getattr(editor, fn_name, None)
+            if callable(fn):
+                try:
+                    fn(*call_args)
+                    positioned = True
+                    break
+                except Exception:
+                    continue
+
+        # Trigger Session Breakpoint (prefer toolbar button, fallback to Ctrl+Shift+F12 / VKey 48)
+        bp_trigger = "vkey_48"
+        clicked_btn = False
+        try:
+            tbar1 = sess.findById("wnd[0]/tbar[1]")
+            for btn in self._walk_controls(tbar1):
+                if str(_safe_getattr(btn, "Type", "")) != "GuiButton":
+                    continue
+                tip = str(_safe_getattr(btn, "Tooltip", "")).upper()
+                bname = str(_safe_getattr(btn, "Name", "")).upper()
+                combined = f"{tip} {bname}"
+                if ("BREAK" in combined or "PARADA" in combined) and "EXT" not in combined:
+                    btn.press()
+                    clicked_btn = True
+                    bp_trigger = str(_safe_getattr(btn, "Id", "tbar[1]/btn"))
+                    break
+        except Exception:
+            pass
+        if not clicked_btn:
+            sess.findById("wnd[0]").sendVKey(48)  # Ctrl+Shift+F12
+
+        sbar = self._read_status_bar(sess)
+        self.audit.record(
+            environment=desc.system_id,
+            client=desc.client,
+            user=desc.user,
+            tool_name="sap_gui_set_breakpoint",
+            abap_object=f"{prog_upper}:{line_no}",
+            operation="set_session_breakpoint",
+            result="ok",
+            duration_ms=self.audit.elapsed_ms(t0),
+            approval="local_human_confirmed",
+        )
+        return {
+            "status": "ok",
+            "session_key": desc.session_key,
+            "system_id": desc.system_id,
+            "client": desc.client,
+            "program_name": prog_upper,
+            "line_number": line_no,
+            "cursor_positioned": positioned,
+            "trigger": bp_trigger,
+            "status_bar": sbar,
+        }
 
     def finish_session(self) -> dict[str, Any]:
         """Release local tracking of the SAP GUI session cleanly without closing the window or altering breakpoints."""

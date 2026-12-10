@@ -295,6 +295,7 @@ def test_mcp_server_exposes_gui_tools_and_gui_only_stdio_works(tmp_path: Path):
         "sap_gui_debug_step_out",
         "sap_gui_debug_continue",
         "sap_gui_debug_breakpoints",
+        "sap_gui_set_breakpoint",
         "sap_gui_debug_finish",
         "sap_investigate_error",
         "sap_generate_diagnosis",
@@ -349,3 +350,224 @@ def test_scripting_preflight_reads_enables_qad_blocks_prd_and_checks_complementa
     assert rep.complementary_parameters["sapgui/user_scripting_set_readonly"] == "TRUE"
     assert len(rep.blockers) == 1
     assert len(rep.warnings) == 1
+
+
+def test_get_variables_auto_switches_to_locals_and_read_variable_auto_watches_v1(tmp_path: Path):
+    """Verify auto-switching to Locais tab when V1 is empty, and auto-watching in V1 VARNAME only."""
+    from sap_debug.gui_debugger import SapGuiDebuggerAdapter
+
+    class _Cell:
+        def __init__(self, cid: str, text: str = ""):
+            self.Type = "GuiTextField"
+            self.Id = cid
+            self.Text = text
+            self.writes: list[str] = []
+
+        @property
+        def text(self) -> str:
+            return self.Text
+
+        @text.setter
+        def text(self, val: str) -> None:
+            self.writes.append(val)
+            self.Text = val
+
+    class _TableCtrl:
+        def __init__(self, cid: str, cells: list[_Cell]):
+            self.Type = "GuiTableControl"
+            self.Id = cid
+            self.Children = cells
+            self.Columns = []
+
+    class _Tab:
+        def __init__(self, cid: str, on_select):
+            self.Type = "GuiTab"
+            self.Id = cid
+            self._on_select = on_select
+            self.selected_count = 0
+
+        def select(self):
+            self.selected_count += 1
+            self._on_select()
+
+    v1_name_0 = _Cell("/wnd[0]/tblSAPLSTPDA_TOOL_QUICK_VARSTC_QUICK_VARS_1/txtDYNP_VARS-WA_V1-VARNAME[1,0]", "")
+    v1_val_0 = _Cell("/wnd[0]/tblSAPLSTPDA_TOOL_QUICK_VARSTC_QUICK_VARS_1/txtDYNP_VARS-WA_V1-VARVALUE[3,0]", "")
+    loc_name_0 = _Cell("/wnd[0]/tblSAPLSTPDA_TOOL_QUICK_VARSTC_LOCALS/txtDYNP_VARS-WA_LOCAL-VARNAME[2,0]", "LV_BUKRS")
+    loc_val_0 = _Cell("/wnd[0]/tblSAPLSTPDA_TOOL_QUICK_VARSTC_LOCALS/txtDYNP_VARS-WA_LOCAL-VARVALUE[4,0]", "2110")
+
+    tbl_v1 = _TableCtrl("/wnd[0]/tblSAPLSTPDA_TOOL_QUICK_VARSTC_QUICK_VARS_1", [v1_name_0, v1_val_0])
+    tbl_locals = _TableCtrl("/wnd[0]/tblSAPLSTPDA_TOOL_QUICK_VARSTC_LOCALS", [loc_name_0, loc_val_0])
+
+    active_tab = {"name": "V1"}
+
+    class _Wnd0:
+        Type = "GuiMainWindow"
+        Id = "/wnd[0]"
+        Text = "ABAP debugger(2)"
+
+        def __init__(self):
+            self.tab_v1 = _Tab("/wnd[0]/tabsTAB_QUICK_VARS/tabp_TOOL_QVS1_V1", lambda: active_tab.__setitem__("name", "V1"))
+            self.tab_l = _Tab("/wnd[0]/tabsTAB_QUICK_VARS/tabp_TOOL_QVS1_L", lambda: active_tab.__setitem__("name", "L"))
+            self.vkeys: list[int] = []
+
+        @property
+        def Children(self):
+            tbl = tbl_v1 if active_tab["name"] == "V1" else tbl_locals
+            return [self.tab_v1, self.tab_l, tbl]
+
+        def sendVKey(self, k: int):
+            self.vkeys.append(k)
+            if k == 0 and v1_name_0.Text == "<FS_ACC>-BUKRS":
+                v1_val_0.Text = "2110"
+
+    wnd0 = _Wnd0()
+
+    class _FakeSess:
+        Info = MagicMock(SystemName="S4Q", Client="100", User="CSILVA", ApplicationServer="sjsaps4hapq01", Transaction="S000", Program="RSTPDAMAIN", ScreenNumber=100)
+
+        def findById(self, cid: str):
+            assert cid == "wnd[0]"
+            return wnd0
+
+    fake_sess = _FakeSess()
+    fake_conn = MagicMock(Children=[fake_sess])
+    fake_app = MagicMock(Children=[fake_conn])
+
+    adapter = SapGuiDebuggerAdapter(
+        application_provider=lambda: fake_app,
+        audit_logger=SapAuditLogger(tmp_path / "audit_watch.jsonl"),
+        allowed_user="CSILVA",
+    )
+    adapter.select_session(system_id="S4Q", client="100")
+
+    # 1. V1 is empty -> get_variables() auto-switches to Locais and returns LV_BUKRS
+    res_vars = adapter.get_variables()
+    assert res_vars["status"] == "ok"
+    assert wnd0.tab_l.selected_count == 1
+    assert any(r.get("VARNAME") == "LV_BUKRS" and r.get("VARVALUE") == "2110" for r in res_vars["variables"])
+
+    # 2. read_variable('<FS_ACC>-BUKRS') auto-switches back to V1, writes ONLY VARNAME (never VARVALUE!), presses Enter
+    res_watch = adapter.read_variable("<FS_ACC>-BUKRS")
+    assert res_watch["status"] == "ok"
+    assert res_watch["found"] is True
+    assert res_watch.get("auto_watched") is True
+    assert v1_name_0.writes == ["<FS_ACC>-BUKRS"]
+    assert v1_val_0.writes == []
+    assert 0 in wnd0.vkeys
+    assert res_watch["entries"][0]["VARVALUE"] == "2110"
+
+
+def test_set_session_breakpoint_qad_display_only_and_blocks_prd(tmp_path: Path):
+    """Verify sap_gui_set_breakpoint sets session BP in SE38 Display mode in S4Q and permanently blocks S4P."""
+    from sap_debug.gui_debugger import SapGuiDebuggerAdapter
+
+    class _FakeEditor:
+        Type = "GuiShell"
+        SubType = "AbapEditor"
+        Id = "/wnd[0]/usr/cntlEDITOR/shellcont/shell"
+        FirstVisibleLine = 1
+
+        def __init__(self):
+            self.positions: list[tuple[int, int]] = []
+
+        def SetSelectionPosInLine(self, line: int, col: int):
+            self.positions.append((line, col))
+
+    class _FakeBtn:
+        Type = "GuiButton"
+
+        def __init__(self, cid: str, tooltip: str):
+            self.Id = cid
+            self.Name = cid.split("/")[-1]
+            self.Tooltip = tooltip
+            self.pressed = 0
+
+        def press(self):
+            self.pressed += 1
+
+    class _FakeToolbar:
+        Type = "GuiToolbar"
+        Id = "/wnd[0]/tbar[1]"
+
+        def __init__(self, buttons):
+            self.Children = buttons
+
+    editor = _FakeEditor()
+    btn_ext = _FakeBtn("/wnd[0]/tbar[1]/btn[30]", "Definir/eliminar ponto de parada externo")
+    btn_sess = _FakeBtn("/wnd[0]/tbar[1]/btn[29]", "Definir/eliminar ponto de parada de sessão (Ctrl+Shift+F12)")
+    tbar1 = _FakeToolbar([btn_ext, btn_sess])
+    sbar = MagicMock(Text="Ponto de parada de sessão definido", MessageType="S", MessageId="ED", MessageNumber="111")
+
+    class _Wnd0:
+        Type = "GuiMainWindow"
+        Id = "/wnd[0]"
+        Text = "Editor ABAP: Include ZFI_INC_CHANGE_PROFIT_CENTER exibir"
+        Children = [editor]
+        vkeys: list[int] = []
+
+        def sendVKey(self, k: int):
+            self.vkeys.append(k)
+
+    wnd0 = _Wnd0()
+
+    def _make_sess(sysid: str):
+        class _Sess:
+            Info = MagicMock(
+                SystemName=sysid, Client="100", User="CSILVA",
+                ApplicationServer="sjsaps4hapq01", Transaction="SE38",
+                Program="SAPLS38E", ScreenNumber=500,
+            )
+
+            def findById(self, cid: str):
+                if cid == "wnd[0]":
+                    return wnd0
+                if cid == "wnd[0]/tbar[1]":
+                    return tbar1
+                if cid == "wnd[0]/sbar":
+                    return sbar
+                raise KeyError(cid)
+
+        return _Sess()
+
+    # 1. QAD (S4Q) -> succeeds, positions line 97, presses session BP button (not external)
+    qad_app = MagicMock(Children=[MagicMock(Children=[_make_sess("S4Q")])])
+    qad_adapter = SapGuiDebuggerAdapter(
+        application_provider=lambda: qad_app,
+        human_confirm_callback=lambda t, m: True,
+        audit_logger=SapAuditLogger(tmp_path / "bp_qad.jsonl"),
+        allowed_user="CSILVA",
+    )
+    res = qad_adapter.set_session_breakpoint(program_name="ZFI_INC_CHANGE_PROFIT_CENTER", line_number=97)
+    assert res["status"] == "ok"
+    assert res["program_name"] == "ZFI_INC_CHANGE_PROFIT_CENTER"
+    assert res["line_number"] == 97
+    assert res["cursor_positioned"] is True
+    assert editor.positions == [(97, 1)]
+    assert btn_sess.pressed == 1
+    assert btn_ext.pressed == 0
+    assert "definido" in res["status_bar"]["text"].lower()
+
+    # 1b. Verify full MCP server dispatch (SapSecurityGuard + SapDebugMcpServer) in QAD
+    qad_server = SapDebugMcpServer(
+        environment=SapEnvironment.QAD,
+        security_guard=SapSecurityGuard(SapEnvironment.QAD, dry_run=False),
+        audit_logger=SapAuditLogger(tmp_path / "bp_mcp_qad.jsonl"),
+        rfc_client=MagicMock(),
+        adt_client=None,
+        gui_debugger=qad_adapter,
+    )
+    mcp_res = qad_server.call_tool("sap_gui_set_breakpoint", {"program_name": "ZFI_INC_CHANGE_PROFIT_CENTER", "line_number": 97})
+    assert mcp_res["status"] == "ok"
+
+    # 2. PRD (S4P) -> permanently blocked!
+    prd_app = MagicMock(Children=[MagicMock(Children=[_make_sess("S4P")])])
+    prd_adapter = SapGuiDebuggerAdapter(
+        application_provider=lambda: prd_app,
+        human_confirm_callback=lambda t, m: True,
+        audit_logger=SapAuditLogger(tmp_path / "bp_prd.jsonl"),
+        allowed_user="CSILVA",
+    )
+    with pytest.raises(SapSecurityError):
+        prd_adapter.set_session_breakpoint(program_name="ZFI_INC_CHANGE_PROFIT_CENTER", line_number=97)
+
+
