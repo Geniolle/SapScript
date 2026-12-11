@@ -137,10 +137,46 @@ def fluxo_departamento(
     if not caminho or not os.path.exists(caminho):
         return {"ok": False, "status": "ERRO", "message": f"Ficheiro Excel não encontrado: {caminho}"}
 
-    dados = mod.carregar_projeto_perfil(caminho)
-
-    # Se não foi indicado departamento ou se a subação é listar
+    # Se não foi indicado departamento ou se a subação é listar -> leitura leve (read_only) apenas da folha CONTROLO
     if not departamento or subacao == "listar":
+        try:
+            import openpyxl
+            wb_ro = openpyxl.load_workbook(caminho, read_only=True, data_only=True)
+            if "CONTROLO" in wb_ro.sheetnames:
+                ws_ctrl = wb_ro["CONTROLO"]
+                lista_ctrl = []
+                proximo = None
+                for idx, row in enumerate(ws_ctrl.iter_rows(min_row=2, values_only=True), start=2):
+                    if not row:
+                        continue
+                    dep_nome = str(row[0] or "").strip()
+                    if not dep_nome:
+                        continue
+                    st_val = str(row[1] or "").strip() or "PENDENTE"
+                    ts_val = str(row[2] or "")[:19]
+                    is_pend = st_val.upper() != "PROCESSADO"
+                    if is_pend and proximo is None:
+                        proximo = dep_nome
+                    lista_ctrl.append({
+                        "linha": idx,
+                        "departamento": dep_nome,
+                        "status": st_val,
+                        "timestamp": ts_val,
+                        "pendente": is_pend,
+                    })
+                wb_ro.close()
+                return {
+                    "ok": True,
+                    "subacao": "listar",
+                    "departamentos": lista_ctrl,
+                    "proximo_sugerido": proximo,
+                    "total": len(lista_ctrl),
+                }
+            wb_ro.close()
+        except Exception:
+            pass
+
+        dados = mod.carregar_projeto_perfil(caminho)
         lista_ctrl = [
             {
                 "linha": c.get("linha"),
@@ -159,6 +195,8 @@ def fluxo_departamento(
             "proximo_sugerido": proximo,
             "total": len(lista_ctrl),
         }
+
+    dados = mod.carregar_projeto_perfil(caminho)
 
     dep_alvo = departamento.strip()
     # Permitir selecionar por linha numérica
@@ -374,19 +412,165 @@ def correcao_sincronizacao_posterior(caminho_excel: Optional[str] = None) -> Dic
 # =====================================================================
 
 def diagnostico_su53(
-    username: str,
+    username: str = "",
     target_env: str = "PRD",
     tcode_atribuir: Optional[str] = None,
     caminho_excel: Optional[str] = None,
+    departamento: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Executa a Opção 6: Diagnóstico de buffer SU53 via RFC e fluxo de atribuição."""
-    u_clean = username.strip().upper()
-    if not u_clean:
-        return {"ok": False, "message": "ID do utilizador SAP não pode estar vazio."}
+    """Executa a Opção 6: Diagnóstico de buffer SU53 via RFC (por utilizador ou por departamento) e fluxo de atribuição."""
+    u_clean = (username or "").strip().upper()
+    dep_clean = (departamento or "").strip()
+    if not u_clean and not dep_clean:
+        return {"ok": False, "message": "Indique o ID do utilizador SAP ou o departamento."}
 
     env_clean = "QAD" if target_env.strip().upper() in ("QAS", "QAD") else "PRD"
     mod_su53 = get_pesquisa_su53_module()
     caminho = caminho_excel or mod_su53.CAMINHO_EXCEL_PADRAO
+
+    if dep_clean and not u_clean:
+        mod = get_projeto_perfil_module()
+        caminho_proj = caminho_excel or mod.encontrar_excel_padrao()
+        if not caminho_proj or not os.path.exists(caminho_proj):
+            return {"ok": False, "message": f"Ficheiro Excel do projeto não encontrado: {caminho_proj}"}
+
+        dados = mod.carregar_projeto_perfil(caminho_proj)
+        raw_parts = [p.strip() for p in dep_clean.split(",") if p.strip()]
+        resolved_deps: list[str] = []
+        seen_users: set[str] = set()
+        users_to_check: list[dict[str, str]] = []
+
+        for part in raw_parts:
+            dep_alvo = part
+            if dep_alvo.isdigit():
+                item_match = next((c for c in dados.controlo if str(c.get("linha")) == dep_alvo), None)
+                if item_match:
+                    dep_alvo = str(item_match.get("departamento") or dep_alvo)
+            analise = mod.analisar_departamento_proposta(dados, dep_alvo)
+            if not analise.get("encontrado"):
+                if len(raw_parts) == 1:
+                    return {
+                        "ok": False,
+                        "modo": "departamento",
+                        "departamento": dep_alvo,
+                        "message": analise.get("mensagem", f"Departamento '{dep_alvo}' não encontrado na folha Proposta Ativa."),
+                    }
+                continue
+            resolved_deps.append(dep_alvo)
+            for u_row in (analise.get("usuarios", []) or []):
+                uid = str(u_row.get("usuario") or "").strip().upper()
+                if uid and uid not in seen_users:
+                    seen_users.add(uid)
+                    users_to_check.append({"usuario": uid, "nome": str(u_row.get("nome") or "").strip()})
+
+        if not resolved_deps:
+            return {
+                "ok": False,
+                "modo": "departamento",
+                "departamento": dep_clean,
+                "message": f"Nenhum departamento válido encontrado para '{dep_clean}'.",
+            }
+        dep_alvo = resolved_deps[0] if len(resolved_deps) == 1 else f"{len(resolved_deps)} departamentos ({', '.join(resolved_deps[:3])}{'...' if len(resolved_deps) > 3 else ''})"
+
+        tcodes_all: list[dict[str, Any]] = []
+        objetos_all: list[dict[str, Any]] = []
+        usuarios_resumo: list[dict[str, Any]] = []
+        total_erros_all = 0
+
+        for u_item in users_to_check:
+            uid = u_item["usuario"]
+            try:
+                erros_u = mod_su53.consultar_erros_su53_rfc(uid, target_env=env_clean)
+            except Exception as exc:
+                usuarios_resumo.append({
+                    "usuario": uid,
+                    "nome": u_item["nome"],
+                    "total_erros": 0,
+                    "total_transacoes": 0,
+                    "total_objetos": 0,
+                    "erro_rfc": str(exc),
+                })
+                continue
+
+            total_erros_all += len(erros_u)
+            trans_u, objs_u = mod_su53.agrupar_erros_para_analise(erros_u)
+
+            for t in trans_u:
+                tc = t.get("tcode_falha")
+                sug_role = None
+                roles_encontradas = []
+                if os.path.exists(caminho):
+                    try:
+                        roles_encontradas = mod_su53.buscar_funcao_individual_para_transacao(
+                            caminho_excel=caminho,
+                            tcode=tc,
+                            usuario=uid,
+                        )
+                        if roles_encontradas:
+                            sug_role = roles_encontradas[0].get("role")
+                    except Exception:
+                        pass
+                tcodes_all.append({
+                    "usuario": uid,
+                    "tcode": tc,
+                    "rc": t.get("rc"),
+                    "data": t.get("data"),
+                    "hora": t.get("hora"),
+                    "sugestao_role": sug_role,
+                    "roles_encontradas": roles_encontradas,
+                })
+
+            for o in objs_u:
+                o_enr = mod_su53.enriquecer_objeto_com_proposta(o, caminho, uid)
+                objetos_all.append({
+                    "usuario": uid,
+                    "aplicacao": o_enr.get("aplicacao") or "",
+                    "nome_aplicacao": o_enr.get("nome_aplicacao") or "",
+                    "objeto": o_enr.get("objeto"),
+                    "descricao": o_enr.get("descricao") or "",
+                    "rc": o_enr.get("rc_mais_recente"),
+                    "data_hora": o_enr.get("data_hora_recente"),
+                    "programa": o_enr.get("programa") or "",
+                    "linha": o_enr.get("linha") or 0,
+                    "total_ocorrencias": o_enr.get("total_ocorrencias") or 1,
+                    "campos": [
+                        {"campo": f, "valor": v}
+                        for f, v in (o_enr.get("campos_relevantes") or [])
+                    ],
+                    "campos_formatados": ", ".join([f"{f} = {v}" for f, v in (o_enr.get("campos_relevantes") or [])]),
+                    "funcoes_proposta": o_enr.get("funcoes_proposta") or [],
+                    "funcao_proposta": o_enr.get("funcao_proposta"),
+                    "relatorio": mod_su53.formatar_relatorio_erro_aplicacao(o_enr),
+                })
+
+            usuarios_resumo.append({
+                "usuario": uid,
+                "nome": u_item["nome"],
+                "total_erros": len(erros_u),
+                "total_transacoes": len(trans_u),
+                "total_objetos": len(objs_u),
+            })
+
+        users_with_errors = sum(1 for u in usuarios_resumo if u["total_erros"] > 0)
+        return {
+            "ok": True,
+            "modo": "departamento",
+            "departamento": dep_alvo,
+            "usuario": f"Depto: {dep_alvo}",
+            "target_env": env_clean,
+            "total_usuarios": len(users_to_check),
+            "total_usuarios_com_erros": users_with_errors,
+            "total_erros": total_erros_all,
+            "total_erros_buffer": total_erros_all,
+            "total_transacoes": len(tcodes_all),
+            "total_objetos": len(objetos_all),
+            "usuarios_resumo": usuarios_resumo,
+            "transacoes": tcodes_all,
+            "transacoes_bloqueadas": tcodes_all,
+            "objetos": objetos_all,
+            "objetos_em_falta": objetos_all,
+            "message": f"Diagnóstico SU53 concluído para o departamento '{dep_alvo}' em {env_clean}: {len(users_to_check)} utilizadores analisados, {users_with_errors} com falhas ({len(tcodes_all)} transações e {len(objetos_all)} objetos).",
+        }
 
     if tcode_atribuir:
         tc_alvo = tcode_atribuir.strip().upper()
@@ -488,13 +672,21 @@ def atribuir_objetos_e_funcoes_su53(
     username: str,
     target_env: str = "PRD",
     caminho_excel: Optional[str] = None,
+    tipo_atualizacao: str = "ambos",
 ) -> Dict[str, Any]:
     """Atribui as funções individuais correspondentes às transações bloqueadas na função composta
-    do utilizador (no Excel e no SAP via RFC), e registra os objetos de autorização em falta
-    na folha PFCG_AUTHORITY vinculados ao perfil da transação."""
+    do utilizador (no Excel e no SAP via RFC), e/ou registra os objetos de autorização em falta
+    na folha PFCG_AUTHORITY vinculados à função sugerida na Proposta.
+    tipo_atualizacao: 'transacoes', 'objetos' ou 'ambos'."""
     import openpyxl
     import shutil
     from datetime import datetime
+
+    modo = str(tipo_atualizacao or "ambos").strip().lower()
+    if modo not in ("transacoes", "objetos", "ambos"):
+        modo = "ambos"
+    incluir_transacoes = modo in ("transacoes", "ambos")
+    incluir_objetos = modo in ("objetos", "ambos")
 
     u_clean = username.strip().upper()
     if not u_clean:
@@ -563,156 +755,294 @@ def atribuir_objetos_e_funcoes_su53(
 
     funcoes_atribuidas = []
     roles_mapeadas = []
+    roles_associadas_processadas = set()
+    nome_sheet_dep = mod_su53.resolver_nome_sheet_departamento(caminho, departamento) if departamento else None
+
+    def _associar_funcao_composta(sgl_role_raw: str, tcode_origem: str = "", mensagem: str = "Atribuída à função composta e ajustada no SAP") -> None:
+        sgl_norm = str(sgl_role_raw or "").strip().upper()
+        if not sgl_norm:
+            return
+        if sgl_norm not in roles_mapeadas:
+            roles_mapeadas.append(sgl_norm)
+        if sgl_norm in roles_associadas_processadas:
+            return
+        roles_associadas_processadas.add(sgl_norm)
+
+        tc_ref = str(tcode_origem or "").strip().upper()
+        res_excel = {"ok": False}
+        if dados_user and nome_sheet_dep:
+            try:
+                res_excel = mod_su53.aplicar_alteracoes_excel(
+                    caminho_excel=caminho,
+                    dados_user=dados_user,
+                    tcode=tc_ref,
+                    single_role=sgl_norm,
+                    nome_sheet_dep=nome_sheet_dep
+                )
+            except Exception as exc_ex:
+                res_excel = {"ok": False, "erro": str(exc_ex)}
+
+        res_sap = {"ok": False}
+        try:
+            res_sap = mod_su53.sincronizar_sap_rfc(
+                env=env_clean,
+                composite_role=comp_role,
+                single_role=sgl_norm,
+                usuario=u_clean,
+                tcode=tc_ref or None,
+            )
+        except Exception as exc_sap:
+            res_sap = {"ok": False, "erro": str(exc_sap)}
+
+        funcoes_atribuidas.append({
+            "tcode": tc_ref,
+            "role": sgl_norm,
+            "composta": comp_role,
+            "excel": res_excel.get("ok", False),
+            "sap": res_sap.get("ok", False),
+            "mensagem": mensagem,
+        })
 
     # 3. Atribuir funções individuais correspondentes às transações bloqueadas
-    for t in transacoes:
-        tc = t.get("tcode_falha")
-        if not tc:
-            continue
-        try:
-            roles_enc = mod_su53.buscar_funcao_individual_para_transacao(
-                caminho_excel=caminho, tcode=tc, usuario=u_clean
-            )
-            sgl_role = roles_enc[0].get("role") if roles_enc else None
-        except Exception:
-            sgl_role = None
-
-        if sgl_role:
-            roles_mapeadas.append(sgl_role)
-            # Aplicar no Excel e no SAP
-            res_excel = {"ok": False}
-            nome_sheet_dep = mod_su53.resolver_nome_sheet_departamento(caminho, departamento) if departamento else None
-            if dados_user and nome_sheet_dep:
-                try:
-                    res_excel = mod_su53.aplicar_alteracoes_excel(
-                        caminho_excel=caminho,
-                        dados_user=dados_user,
-                        tcode=tc,
-                        single_role=sgl_role,
-                        nome_sheet_dep=nome_sheet_dep
-                    )
-                except Exception as exc_ex:
-                    res_excel = {"ok": False, "erro": str(exc_ex)}
-
-            # Sincronizar via RFC no SAP
-            res_sap = {"ok": False}
+    if incluir_transacoes:
+        for t in transacoes:
+            tc = t.get("tcode_falha")
+            if not tc:
+                continue
             try:
-                res_sap = mod_su53.sincronizar_sap_rfc(
-                    env=env_clean,
-                    composite_role=comp_role,
-                    single_role=sgl_role,
-                    usuario=u_clean
+                roles_enc = mod_su53.buscar_funcao_individual_para_transacao(
+                    caminho_excel=caminho, tcode=tc, usuario=u_clean
                 )
-            except Exception as exc_sap:
-                res_sap = {"ok": False, "erro": str(exc_sap)}
+                sgl_role = roles_enc[0].get("role") if roles_enc else None
+            except Exception:
+                sgl_role = None
 
-            funcoes_atribuidas.append({
-                "tcode": tc,
-                "role": sgl_role,
-                "composta": comp_role,
-                "excel": res_excel.get("ok", False),
-                "sap": res_sap.get("ok", False),
-                "mensagem": "Atribuída à função composta e ajustada no SAP",
-            })
+            if sgl_role:
+                _associar_funcao_composta(sgl_role, tcode_origem=tc)
 
-    # Se não identificou single role de transação, usa a primeira role do utilizador ou composta
-    single_role_alvo = roles_mapeadas[0] if roles_mapeadas else (dados_user.get("funcoes_existentes", [""])[0] if dados_user and dados_user.get("funcoes_existentes") else comp_role)
+    # 3B. Enriquecer objetos em falta com a função sugerida na Proposta (com cache por aplicação) e verificar/associar à composta
+    objetos_proibidos = set(getattr(mod_su53, "OBJETOS_PROIBIDOS_ATUALIZACAO", set()) or set()) | {
+        "S_TABU_DIS",
+        "S_TABU_NAM",
+    }
+    validar_seguranca_fn = getattr(mod_su53, "validar_restricao_seguranca_objeto", None)
+    eh_table_view_fn = getattr(
+        mod_su53,
+        "eh_funcao_table_view",
+        lambda r: str(r or "").strip().upper().startswith("Z_") and str(r or "").strip().upper().endswith("_TABLE_VIEW"),
+    )
+    objetos_enriquecidos = []
+    cache_proposta_app: Dict[tuple, Dict[str, Any]] = {}
+    if incluir_objetos:
+        for o in objetos:
+            app_key = (
+                str(o.get("aplicacao") or "").strip().upper(),
+                str(o.get("tcode_falha") or "").strip().upper(),
+            )
+            if app_key in cache_proposta_app:
+                cached = cache_proposta_app[app_key]
+                o_enr = dict(o)
+                o_enr["nome_aplicacao"] = cached.get("nome_aplicacao", "")
+                o_enr["funcoes_proposta"] = cached.get("funcoes_proposta", [])
+                o_enr["funcao_proposta"] = cached.get("funcao_proposta")
+            else:
+                try:
+                    o_enr = mod_su53.enriquecer_objeto_com_proposta(o, caminho, u_clean)
+                except Exception:
+                    o_enr = dict(o)
+                cache_proposta_app[app_key] = {
+                    "nome_aplicacao": o_enr.get("nome_aplicacao", ""),
+                    "funcoes_proposta": o_enr.get("funcoes_proposta", []),
+                    "funcao_proposta": o_enr.get("funcao_proposta"),
+                }
+            objetos_enriquecidos.append(o_enr)
+
+            obj_nome_chk = str(o_enr.get("objeto") or "").strip().upper()
+            if not obj_nome_chk or obj_nome_chk in objetos_proibidos:
+                continue
+
+            fp = o_enr.get("funcao_proposta") or {}
+            role_sugerida = str(fp.get("role") or "").strip().upper()
+            if not role_sugerida:
+                fps = o_enr.get("funcoes_proposta") or []
+                if fps and isinstance(fps[0], dict):
+                    role_sugerida = str(fps[0].get("role") or "").strip().upper()
+
+            if role_sugerida:
+                if validar_seguranca_fn and validar_seguranca_fn(obj_nome_chk, role_sugerida, o_enr.get("campos_relevantes")):
+                    continue
+                if obj_nome_chk in ("S_TABU_DIS", "S_TABU_NAM") and eh_table_view_fn(role_sugerida):
+                    continue
+                app_origem = str(o_enr.get("aplicacao") or o_enr.get("tcode_falha") or "").strip().upper()
+                _associar_funcao_composta(
+                    role_sugerida,
+                    tcode_origem=app_origem,
+                    mensagem="Função sugerida na Proposta verificada/associada à composta e ajustada no SAP",
+                )
+
+    # Fallback apenas quando um objeto não tem função sugerida na Proposta
+    single_role_fallback = roles_mapeadas[0] if roles_mapeadas else (
+        dados_user.get("funcoes_existentes", [""])[0]
+        if dados_user and dados_user.get("funcoes_existentes")
+        else comp_role
+    )
 
     # 4. Atribuir os objetos de autorização em falta na folha PFCG_AUTHORITY
     objetos_atribuidos = []
-    try:
-        wb = openpyxl.load_workbook(caminho)
-        if "PFCG_AUTHORITY" in wb.sheetnames:
-            ws_auth = wb["PFCG_AUTHORITY"]
-            max_id = 0
-            for r in range(2, ws_auth.max_row + 1):
-                v_id = ws_auth.cell(row=r, column=1).value
-                try:
-                    num_id = int(v_id)
-                    if num_id > max_id:
-                        max_id = num_id
-                except Exception:
-                    pass
-
-            for o in objetos:
-                obj_nome = str(o.get("objeto") or "").strip().upper()
-                obj_desc = str(o.get("descricao") or "").strip()
-                if not obj_nome:
-                    continue
-
-                campos_dict = {f: v for f, v in (o.get("campos_relevantes") or [])}
-                actvt_val = str(campos_dict.get("ACTVT") or "").strip()
-                ktokd_val = str(campos_dict.get("KTOKD") or "").strip() or None
-                rltyp_val = str(campos_dict.get("RLTYP") or "").strip() or None
-
-                # Verificar se já existe na folha para idempotência
-                ja_existe = False
+    if incluir_objetos and objetos_enriquecidos:
+        try:
+            wb = openpyxl.load_workbook(caminho)
+            if "PFCG_AUTHORITY" in wb.sheetnames:
+                ws_auth = wb["PFCG_AUTHORITY"]
+                max_id = 0
                 for r in range(2, ws_auth.max_row + 1):
-                    c_comp = str(ws_auth.cell(row=r, column=2).value or "").strip().upper()
-                    c_sgl = str(ws_auth.cell(row=r, column=4).value or "").strip().upper()
-                    c_obj = str(ws_auth.cell(row=r, column=6).value or "").strip().upper()
-                    c_act = str(ws_auth.cell(row=r, column=8).value or "").strip()
-                    if c_comp == comp_role.upper() and c_sgl == single_role_alvo.upper() and c_obj == obj_nome:
-                        if not actvt_val or c_act == actvt_val:
-                            ja_existe = True
-                            break
+                    v_id = ws_auth.cell(row=r, column=1).value
+                    try:
+                        num_id = int(v_id)
+                        if num_id > max_id:
+                            max_id = num_id
+                    except Exception:
+                        pass
 
-                if not ja_existe:
-                    max_id += 1
-                    ws_auth.append([
-                        max_id,
-                        comp_role.strip().upper(),
-                        dados_user.get("nome", "") if dados_user else "ATRIBUIDO SU53",
-                        single_role_alvo.strip().upper(),
-                        obj_desc or single_role_alvo.strip().upper(),
-                        obj_nome,
-                        ktokd_val,
-                        actvt_val or None,
-                        rltyp_val,
-                        "Criado",
-                        "Atribuído via diagnóstico SU53",
-                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "Validado",
-                        "Validado",
-                        None
-                    ])
-                    objetos_atribuidos.append({
-                        "objeto": obj_nome,
-                        "descricao": obj_desc,
-                        "role": single_role_alvo,
-                        "composta": comp_role,
-                        "actvt": actvt_val,
-                        "status": "REGISTADO",
-                    })
-                else:
-                    objetos_atribuidos.append({
-                        "objeto": obj_nome,
-                        "descricao": obj_desc,
-                        "role": single_role_alvo,
-                        "composta": comp_role,
-                        "actvt": actvt_val,
-                        "status": "JA_EXISTIA",
-                    })
+                for o in objetos_enriquecidos:
+                    obj_nome = str(o.get("objeto") or "").strip().upper()
+                    obj_desc = str(o.get("descricao") or "").strip()
+                    if not obj_nome:
+                        continue
 
-            wb.save(caminho)
-            wb.close()
-    except Exception as exc_auth:
-        return {
-            "ok": False,
-            "message": f"Erro ao registar na folha PFCG_AUTHORITY: {exc_auth}",
-            "funcoes_atribuidas": funcoes_atribuidas,
-        }
+                    fp = o.get("funcao_proposta") or {}
+                    role_obj = str(fp.get("role") or "").strip().upper()
+                    if not role_obj:
+                        fps = o.get("funcoes_proposta") or []
+                        if fps and isinstance(fps[0], dict):
+                            role_obj = str(fps[0].get("role") or "").strip().upper()
+                    if not role_obj:
+                        role_obj = str(single_role_fallback or comp_role).strip().upper()
+
+                    campos_dict = {f: v for f, v in (o.get("campos_relevantes") or [])}
+                    actvt_val = str(campos_dict.get("ACTVT") or campos_dict.get("PS_ACTVT") or "").strip()
+                    ktokd_val = str(campos_dict.get("KTOKD") or "").strip() or None
+                    rltyp_val = str(campos_dict.get("RLTYP") or "").strip() or None
+
+                    motivo_bloqueio = (
+                        validar_seguranca_fn(obj_nome, role_obj, campos_dict)
+                        if validar_seguranca_fn
+                        else None
+                    )
+                    if not motivo_bloqueio and obj_nome in ("S_TABU_DIS", "S_TABU_NAM") and eh_table_view_fn(role_obj):
+                        motivo_bloqueio = (
+                            f"VIOLAÇÃO EWA S4P 11.2.5.2.1: Proibido atribuir {obj_nome} em {role_obj} "
+                            f"(padrão Z_*_TABLE_VIEW). Só pode ser atribuído manualmente pela equipa de autorizações SAP."
+                        )
+
+                    if obj_nome in objetos_proibidos or motivo_bloqueio:
+                        objetos_atribuidos.append({
+                            "objeto": obj_nome,
+                            "descricao": obj_desc,
+                            "role": role_obj,
+                            "composta": comp_role,
+                            "actvt": actvt_val,
+                            "status": "BLOQUEADO_SEGURANCA",
+                            "motivo": motivo_bloqueio or (
+                                f"Objeto {obj_nome} bloqueado para atribuição automática — só pode ser atribuído manualmente pela equipa de autorizações SAP."
+                            ),
+                        })
+                        continue
+
+                    # Verificar se já existe na folha para idempotência
+                    ja_existe = False
+                    for r in range(2, ws_auth.max_row + 1):
+                        c_comp = str(ws_auth.cell(row=r, column=2).value or "").strip().upper()
+                        c_sgl = str(ws_auth.cell(row=r, column=4).value or "").strip().upper()
+                        c_obj = str(ws_auth.cell(row=r, column=6).value or "").strip().upper()
+                        c_act = str(ws_auth.cell(row=r, column=8).value or "").strip()
+                        if c_comp == comp_role.upper() and c_sgl == role_obj.upper() and c_obj == obj_nome:
+                            if not actvt_val or c_act == actvt_val:
+                                ja_existe = True
+                                break
+
+                    if not ja_existe:
+                        max_id += 1
+                        ws_auth.append([
+                            max_id,
+                            comp_role.strip().upper(),
+                            dados_user.get("nome", "") if dados_user else "ATRIBUIDO SU53",
+                            role_obj,
+                            obj_desc or role_obj,
+                            obj_nome,
+                            ktokd_val,
+                            actvt_val or None,
+                            rltyp_val,
+                            "Criado",
+                            "Atribuído via diagnóstico SU53",
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "Validado",
+                            "Validado",
+                            None
+                        ])
+                        objetos_atribuidos.append({
+                            "objeto": obj_nome,
+                            "descricao": obj_desc,
+                            "role": role_obj,
+                            "composta": comp_role,
+                            "actvt": actvt_val,
+                            "status": "REGISTADO",
+                        })
+                    else:
+                        objetos_atribuidos.append({
+                            "objeto": obj_nome,
+                            "descricao": obj_desc,
+                            "role": role_obj,
+                            "composta": comp_role,
+                            "actvt": actvt_val,
+                            "status": "JA_EXISTIA",
+                        })
+
+                import zipfile
+                tmp_save = f"{caminho}.tmp_{os.getpid()}.xlsx"
+                try:
+                    wb.save(tmp_save)
+                    wb.close()
+                    if not zipfile.is_zipfile(tmp_save):
+                        raise RuntimeError("Ficheiro Excel temporário gerado é inválido.")
+                    os.replace(tmp_save, caminho)
+                except Exception:
+                    try:
+                        wb.close()
+                    except Exception:
+                        pass
+                    if os.path.exists(tmp_save):
+                        try:
+                            os.remove(tmp_save)
+                        except Exception:
+                            pass
+                    raise
+        except Exception as exc_auth:
+            return {
+                "ok": False,
+                "message": f"Erro ao registar na folha PFCG_AUTHORITY: {exc_auth}",
+                "funcoes_atribuidas": funcoes_atribuidas,
+            }
+
+    single_role_alvo = single_role_fallback
+    if modo == "transacoes":
+        resumo_msg = f"Atribuição de transações concluída para {u_clean} ({env_clean}): {len(funcoes_atribuidas)} função(ões) associada(s) a {comp_role}."
+    elif modo == "objetos":
+        resumo_msg = f"Atribuição de objetos concluída para {u_clean} ({env_clean}): {len(funcoes_atribuidas)} função(ões) associada(s) a {comp_role} e {len(objetos_atribuidos)} objeto(s) tratado(s) em PFCG_AUTHORITY."
+    else:
+        resumo_msg = f"Atribuição concluída para {u_clean} ({env_clean}): {len(funcoes_atribuidas)} função(ões) associada(s) a {comp_role} e {len(objetos_atribuidos)} objeto(s) registado(s) em PFCG_AUTHORITY."
 
     return {
         "ok": True,
         "usuario": u_clean,
         "composite_role": comp_role,
         "target_env": env_clean,
+        "tipo_atualizacao": modo,
         "single_role_alvo": single_role_alvo,
         "funcoes_atribuidas": funcoes_atribuidas,
         "objetos_atribuidos": objetos_atribuidos,
         "total_funcoes_atribuidas": len(funcoes_atribuidas),
         "total_objetos_atribuidos": len(objetos_atribuidos),
-        "message": f"Atribuição concluída para {u_clean}: {len(funcoes_atribuidas)} função(ões) associada(s) a {comp_role} e {len(objetos_atribuidos)} objeto(s) registado(s) em PFCG_AUTHORITY.",
+        "message": resumo_msg,
     }
 

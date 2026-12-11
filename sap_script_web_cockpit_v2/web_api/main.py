@@ -200,8 +200,11 @@ app = FastAPI(title="SAP Script Web", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="web_api/static"), name="static")
 templates = Jinja2Templates(directory="web_api/templates")
 
-from web_api.sap_debug_routes import router as sap_debug_router
-app.include_router(sap_debug_router)
+try:
+    from web_api.sap_debug_routes import router as sap_debug_router
+    app.include_router(sap_debug_router)
+except ImportError:
+    pass
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -784,6 +787,41 @@ async def api_add_jira_comment(ticket_key: str, payload: CommentRequest) -> dict
             raise HTTPException(status_code=400, detail="O comentário não pode estar vazio.")
         success = await asyncio.to_thread(add_jira_comment, ticket_key, payload.comment.strip())
         return {"status": "success", "jira_updated": success}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+class CreateSapDevTicketRequest(BaseModel):
+    summary: str
+    description: str = ""
+    issue_type_id: str = "13345"
+    assignee_account_id: str | None = None
+
+
+@app.post("/api/jira/tickets/{ticket_key}/create-dev-ticket")
+async def api_create_sap_dev_ticket(ticket_key: str, payload: CreateSapDevTicketRequest) -> dict[str, Any]:
+    """Cria um ticket no projeto SAP - Desenvolvimento e liga-o ao ticket IZ de origem."""
+    from web_api.jira_client import create_sap_dev_ticket
+    from web_api.store import append_jira_ticket_linked_key
+
+    try:
+        clean_summary = (payload.summary or "").strip()
+        if not clean_summary:
+            raise HTTPException(status_code=400, detail="O sumário não pode estar vazio.")
+        result = await asyncio.to_thread(
+            create_sap_dev_ticket,
+            source_ticket_key=ticket_key,
+            summary=clean_summary,
+            description=payload.description or "",
+            issue_type_id=payload.issue_type_id or "13345",
+            assignee_account_id=payload.assignee_account_id,
+        )
+        new_key = result.get("key") or ""
+        if new_key:
+            result["linked_keys"] = append_jira_ticket_linked_key(ticket_key, new_key)
+        return result
     except HTTPException:
         raise
     except Exception as exc:

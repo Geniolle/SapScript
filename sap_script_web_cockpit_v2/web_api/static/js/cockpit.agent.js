@@ -54,6 +54,9 @@
     const ASI_PROJETO_PERFIL_PESQUISA_USER_INPUT = 'projeto_perfil_pesquisa_user_input';
     const ASI_PROJETO_PERFIL_DEPTO_INPUT = 'projeto_perfil_depto_input';
     const ASI_PROJETO_PERFIL_SU53_USER_INPUT = 'projeto_perfil_su53_user_input';
+    const ASI_PROJETO_PERFIL_SU53_DEPTO_INPUT = 'projeto_perfil_su53_depto_input';
+    let asiProjetoPerfilDeptoForSu53 = false;
+    let asiProjetoPerfilSu53Env = 'PRD';
     // Sistema SAP escolhido para os procedimentos PFCG (DEV/QAD/PRD/CUA).
     let asiPfcgSystem = 'PRD';
     let asiObycPollingTimer = null;
@@ -1398,6 +1401,9 @@
             belowBubbleHtml: typeof options.belowBubbleHtml === 'string' ? options.belowBubbleHtml : '',
             bubbleClassName: typeof options.bubbleClassName === 'string' ? options.bubbleClassName : '',
             isProcessing: Boolean(options.isProcessing),
+            isThinkingOnly: Boolean(options.isThinkingOnly),
+            isThinking: Boolean(options.isThinking),
+            processingSteps: Array.isArray(options.processingSteps) ? options.processingSteps : [],
             actions: Array.isArray(options.actions) ? options.actions : [],
             actionLevel: Number(options.actionLevel || 0),
             parentActionId: options.parentActionId || '',
@@ -1707,15 +1713,85 @@
         return Boolean(roleName) && ASI_PFCG_ROLE_PATTERN.test(roleName);
     }
 
+    function asiBuildStepChecklistHtml(steps) {
+        const list = Array.isArray(steps) && steps.length > 0 ? steps : [
+            { label: 'Enviar pedido ao worker SAP', status: 'active' },
+            { label: 'Consultar e validar dados no SAP', status: 'pending' },
+            { label: 'Preparar resultado', status: 'pending' },
+        ];
+        const itemsHtml = list.map((step) => {
+            const st = step.status || 'pending';
+            let iconHtml = '';
+            if (st === 'done') {
+                iconHtml = `<span class="asi-step-icon" aria-hidden="true">
+                    <svg width="17" height="17" viewBox="0 0 20 20" fill="none">
+                        <circle cx="10" cy="10" r="8" stroke="#16a34a" stroke-width="1.7" fill="#f0fdf4"></circle>
+                        <path d="M6.5 10.3l2.2 2.2 4.8-5" stroke="#16a34a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+                    </svg>
+                </span>`;
+            } else if (st === 'active') {
+                iconHtml = `<span class="asi-step-icon asi-step-icon--spin" aria-hidden="true">
+                    <svg width="17" height="17" viewBox="0 0 20 20" fill="none">
+                        <circle cx="10" cy="10" r="7.5" stroke="#cbd5e1" stroke-width="1.8"></circle>
+                        <path d="M10 2.5A7.5 7.5 0 0 1 17.5 10" stroke="#475569" stroke-width="2" stroke-linecap="round"></path>
+                    </svg>
+                </span>`;
+            } else {
+                iconHtml = `<span class="asi-step-icon" aria-hidden="true">
+                    <svg width="17" height="17" viewBox="0 0 20 20" fill="none">
+                        <circle cx="10" cy="10" r="7.5" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="3.2 2.6"></circle>
+                    </svg>
+                </span>`;
+            }
+            const itemClass = st === 'done'
+                ? 'asi-step-item asi-step-item--done'
+                : (st === 'active' ? 'asi-step-item asi-step-item--active' : 'asi-step-item asi-step-item--pending');
+            return `<div class="${itemClass}">${iconHtml}<span>${escapeHtml(step.label || '')}</span></div>`;
+        }).join('');
+        return `<div class="asi-steps-card" role="status" aria-live="polite" aria-label="A processar pedido">${itemsHtml}</div>`;
+    }
+
+    function asiGetStepsForAction(actionName, label = '', activeIndex = 0) {
+        const key = String(actionName || '').toLowerCase();
+        let labels;
+        if (key === 'su53') {
+            labels = [
+                'Validar ligação RFC ao SAP',
+                'Consultar erros de autorização SU53',
+                'Cruzar com a matriz de perfis',
+                'Preparar diagnóstico e ações sugeridas',
+            ];
+        } else if (key === 'atribuir_su53') {
+            labels = [
+                'Validar pré-requisitos e ligação SAP',
+                'Atribuir funções e objetos em falta',
+                'Confirmar alterações e gerar relatório',
+            ];
+        } else if (key) {
+            labels = [
+                'Validar ligação ao worker e ambiente SAP',
+                `Executar ${label || actionName} no SAP`,
+                'Consolidar resultados e pendências',
+            ];
+        } else {
+            labels = [
+                'Enviar pedido ao worker SAP',
+                'Consultar e validar dados no SAP',
+                'Preparar resposta',
+            ];
+        }
+        return labels.map((text, idx) => ({
+            label: text,
+            status: idx < activeIndex ? 'done' : (idx === activeIndex ? 'active' : 'pending'),
+        }));
+    }
+
     function asiBuildPfcgProcessingHtml(roleName) {
-        return `
-            <div style="display:flex;align-items:center;gap:10px;">
-                <svg width="14" height="14" viewBox="0 0 50 50" aria-hidden="true" style="flex:0 0 auto;animation: spin 1s linear infinite;color:#94a3b8;">
-                    <circle cx="25" cy="25" r="20" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" style="stroke-dasharray: 1, 150; stroke-dashoffset: 0; animation: dash 1.5s ease-in-out infinite;"></circle>
-                </svg>
-                <span style="font-weight:600;">A analisar ${escapeHtml(roleName)} no SAP ${asiPfcgSystem}...</span>
-            </div>
-        `;
+        return asiBuildStepChecklistHtml([
+            { label: `Ligar ao SAP ${asiPfcgSystem} via RFC`, status: 'done' },
+            { label: `Analisar função ${roleName}`, status: 'active' },
+            { label: 'Estruturar resultado', status: 'pending' },
+        ]);
     }
 
     function asiBuildPfcgDetailRow(label, value) {
@@ -2217,24 +2293,19 @@
     }
 
     function asiBuildPfcgGenericProcessingHtml(message) {
-        return `
-            <div style="display:flex;align-items:center;gap:10px;">
-                <svg width="14" height="14" viewBox="0 0 50 50" aria-hidden="true" style="flex:0 0 auto;animation: spin 1s linear infinite;color:#94a3b8;">
-                    <circle cx="25" cy="25" r="20" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" style="stroke-dasharray: 1, 150; stroke-dashoffset: 0; animation: dash 1.5s ease-in-out infinite;"></circle>
-                </svg>
-                <span style="font-weight:600;">${escapeHtml(message)}</span>
-            </div>
-        `;
+        return asiBuildStepChecklistHtml([
+            { label: String(message || 'A processar pedido no SAP...'), status: 'active' },
+            { label: 'Validar resposta do worker', status: 'pending' },
+            { label: 'Apresentar resultado', status: 'pending' },
+        ]);
     }
 
     function asiBuildThinkingIndicatorHtml() {
-        return `
-            <div class="agent-salsa-thinking-indicator" role="status" aria-label="A processar">
-                <span class="agent-salsa-thinking-dot"></span>
-                <span class="agent-salsa-thinking-dot"></span>
-                <span class="agent-salsa-thinking-dot"></span>
-            </div>
-        `;
+        return asiBuildStepChecklistHtml([
+            { label: 'Enviar pedido ao worker SAP', status: 'active' },
+            { label: 'Consultar dados no SAP', status: 'pending' },
+            { label: 'Preparar resultado', status: 'pending' },
+        ]);
     }
 
     function asiPfcgTransportModeLabel(mode) {
@@ -2770,17 +2841,11 @@
     }
 
     function asiBuildPfcgExcelProcessingHtml(fileName = '', message = 'A abrir o seletor de ficheiros Excel...') {
-        return `
-            <div style="display:flex;align-items:center;gap:10px;">
-                <svg width="14" height="14" viewBox="0 0 50 50" aria-hidden="true" style="flex:0 0 auto;animation: spin 1s linear infinite;color:#94a3b8;">
-                    <circle cx="25" cy="25" r="20" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" style="stroke-dasharray: 1, 150; stroke-dashoffset: 0; animation: dash 1.5s ease-in-out infinite;"></circle>
-                </svg>
-                <div style="display:flex;flex-direction:column;gap:4px;">
-                    <span style="font-weight:600;">${escapeHtml(message)}</span>
-                    ${fileName ? `<span style="font-size:0.76rem;color:var(--text-secondary);">Ficheiro: ${escapeHtml(fileName)}</span>` : ''}
-                </div>
-            </div>
-        `;
+        return asiBuildStepChecklistHtml([
+            { label: String(message || 'A processar ficheiro Excel...'), status: 'active' },
+            { label: fileName ? `Ler ficheiro ${fileName}` : 'Ler e validar estrutura do Excel', status: 'pending' },
+            { label: 'Apresentar pré-visualização', status: 'pending' },
+        ]);
     }
 
     function asiBuildPfcgExcelSummaryHtml(summary) {
@@ -3016,6 +3081,29 @@
         };
     }
 
+    function asiBuildMessageAvatar(isUser) {
+        if (isUser) {
+            return `<span class="agent-salsa-avatar agent-salsa-avatar--user" aria-hidden="true" title="Utilizador">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="8.5" r="3.6"></circle>
+                    <path d="M5.5 19.2c1.2-3.1 3.7-4.7 6.5-4.7s5.3 1.6 6.5 4.7"></path>
+                </svg>
+            </span>`;
+        }
+        return `<span class="agent-salsa-avatar agent-salsa-avatar--agent" aria-hidden="true" title="Agente Salsa IT">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="7" y="7" width="10" height="10" rx="3"></rect>
+                <path d="M12 3v2.5"></path>
+                <path d="M12 18.5V21"></path>
+                <path d="M6.5 12H4"></path>
+                <path d="M20 12h-2.5"></path>
+                <circle cx="10" cy="11" r="0.9" fill="currentColor" stroke="none"></circle>
+                <circle cx="14" cy="11" r="0.9" fill="currentColor" stroke="none"></circle>
+                <path d="M10 14c.6.45 1.27.67 2 .67s1.4-.22 2-.67"></path>
+            </svg>
+        </span>`;
+    }
+
     function asiRenderMessages() {
         const { messages } = asiGetElements();
         if (!messages) return;
@@ -3029,19 +3117,28 @@
                 ? 'chat-msg-bubble chat-msg-user'
                 : `chat-msg-bubble chat-msg-bot${msg.wide ? ' chat-msg-bubble--pfcg' : ''}${msg.bubbleClassName ? ` ${msg.bubbleClassName}` : ''}`;
             const label = isUser ? 'Utilizador' : 'Assistente';
+            const avatarHtml = asiBuildMessageAvatar(isUser);
             const breadcrumbHtml = !isUser && Array.isArray(msg.breadcrumb) && msg.breadcrumb.length > 0
                 ? `<p class="agent-salsa-message-breadcrumb">${escapeHtml(msg.breadcrumb.join(' > '))}</p>`
                 : '';
 
             if (!isUser && (msg.isThinkingOnly || msg.isThinking)) {
+                const steps = Array.isArray(msg.processingSteps) && msg.processingSteps.length > 0
+                    ? msg.processingSteps
+                    : asiGetStepsForAction(
+                        (Array.isArray(msg.breadcrumb) && msg.breadcrumb[msg.breadcrumb.length - 1]) || '',
+                        (Array.isArray(msg.breadcrumb) && msg.breadcrumb[msg.breadcrumb.length - 1]) || '',
+                        0
+                    );
                 return `
                     <div class="${wrapperClass}">
-                        ${breadcrumbHtml}
-                        <p class="agent-salsa-message-label">${label}</p>
-                        <div class="agent-salsa-thinking-indicator" role="status" aria-label="A processar" style="margin-top: 6px; margin-left: 6px;">
-                            <span class="agent-salsa-thinking-dot"></span>
-                            <span class="agent-salsa-thinking-dot"></span>
-                            <span class="agent-salsa-thinking-dot"></span>
+                        <div class="agent-salsa-message-row">
+                            ${avatarHtml}
+                            <div class="agent-salsa-message-body">
+                                ${breadcrumbHtml}
+                                <p class="agent-salsa-message-label">${label}</p>
+                                ${asiBuildStepChecklistHtml(steps)}
+                            </div>
                         </div>
                     </div>
                 `;
@@ -3057,13 +3154,32 @@
                 ? `<div class="agent-salsa-quick-actions-stack">${asiRenderQuickActionButtons(msg.actions, msg.actionLevel || 0, msg.parentActionId || '', msg.selectionGroupKey || '__root__')}</div>`
                 : '';
 
+            if (isUser) {
+                return `
+                    <div class="${wrapperClass}">
+                        <div class="agent-salsa-message-row agent-salsa-message-row--user">
+                            <div class="agent-salsa-message-body agent-salsa-message-body--user">
+                                <p class="agent-salsa-message-label">${label}</p>
+                                <div class="${bubbleClass}">${bubbleContent}</div>
+                            </div>
+                            ${avatarHtml}
+                        </div>
+                    </div>
+                `;
+            }
+
             return `
                 <div class="${wrapperClass}">
-                    ${breadcrumbHtml}
-                    <p class="agent-salsa-message-label">${label}</p>
-                    <div class="${bubbleClass}">${bubbleContent}</div>
-                    ${belowBubbleHtml}
-                    ${actionsHtml}
+                    <div class="agent-salsa-message-row">
+                        ${avatarHtml}
+                        <div class="agent-salsa-message-body">
+                            ${breadcrumbHtml}
+                            <p class="agent-salsa-message-label">${label}</p>
+                            <div class="${bubbleClass}">${bubbleContent}</div>
+                            ${belowBubbleHtml}
+                            ${actionsHtml}
+                        </div>
+                    </div>
                 </div>
             `;
         }).join('');
@@ -7240,18 +7356,37 @@
                 const depName = escapeHtml(d.departamento || '');
                 const status = escapeHtml(d.status || '');
                 const isPending = d.pendente || status.toUpperCase() === 'PENDENTE';
-                const statusBadge = status ? `<span style="font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 6px; ${isPending ? 'background:#fef3c7; color:#b45309;' : 'background:#ecfdf5; color:#047857;'}">${status}</span>` : '';
+                const statusBadge = status
+                    ? (isPending
+                        ? `<span title="${status}" style="display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border-radius: 999px; background: #fef3c7; color: #b45309; font-size: 10px; font-weight: 800; flex-shrink: 0;">•</span>`
+                        : `<span title="${status}" style="display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border-radius: 999px; background: #dcfce7; color: #16a34a; font-size: 10.5px; font-weight: 800; flex-shrink: 0;">✓</span>`)
+                    : '';
                 return `
-                    <div data-agent-action-id="projeto-perfil-depto:${depName}" style="display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; cursor: pointer; transition: background 0.15s ease;" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background='#ffffff'">
-                        <span style="font-weight: 600; color: #1e293b; font-size: 12px;">${depName}</span>
+                    <label class="asi-depto-card" style="display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 10px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease; min-width: 0; margin: 0; user-select: none;">
+                        <input type="checkbox" class="asi-depto-cb" value="${depName}" onchange="asiSyncDeptoSelectionUI(this)" style="display: none;">
+                        <span class="asi-depto-name" style="flex: 1; min-width: 0; display: block; font-weight: 600; color: #1e293b; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${depName}">${depName}</span>
                         ${statusBadge}
-                    </div>
+                    </label>
                 `;
             }).join('');
 
+            const isSu53Mode = asiProjetoPerfilDeptoForSu53;
+            const runBtnLabel = isSu53Mode ? 'Executar SU53' : 'Analisar selecionados';
             return `
-                <div class="asi-pfcg-result-card" style="max-width: 480px; width: 100%; display: flex; flex-direction: column; gap: 5px;">
-                    ${items}
+                <div class="asi-pfcg-result-card asi-depto-selector-card" data-su53-mode="${isSu53Mode ? '1' : '0'}" style="width: 100%; max-width: 960px; display: flex; flex-direction: column; gap: 8px;">
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0;">
+                        <div style="display: flex; align-items: center; gap: 8px;">
+                            <span style="font-size: 12px; font-weight: 700; color: #1e293b;">Departamentos (${deps.length})</span>
+                            <span class="asi-depto-selected-count" style="font-size: 11px; font-weight: 600; color: #64748b;">0 selecionados</span>
+                        </div>
+                        <div style="display: flex; align-items: center; gap: 6px;">
+                            <button type="button" class="asi-depto-toggle-all" onclick="asiToggleAllDeptoCards(this)" style="padding: 4px 10px; font-size: 11px; font-weight: 600; color: #334155; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer;">Selecionar tudo</button>
+                            <button type="button" class="asi-depto-run-btn" onclick="asiRunSelectedDeptos(this)" disabled style="padding: 4px 12px; font-size: 11px; font-weight: 700; color: #ffffff; background: #2563eb; border: none; border-radius: 6px; cursor: not-allowed; opacity: 0.5;">${runBtnLabel}</button>
+                        </div>
+                    </div>
+                    <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px;">
+                        ${items}
+                    </div>
                 </div>
             `;
         }
@@ -7364,20 +7499,73 @@
                 </div>
             `;
         } else if (actionName === 'su53') {
+            const isDeptoMode = result.modo === 'departamento';
             const u = escapeHtml(result.usuario || '');
-            const env = escapeHtml(result.target_env || 'PRD');
+            const depRaw = String(result.departamento || '');
+            const env = String(result.target_env || 'PRD');
             const totalErros = result.total_erros_buffer !== undefined ? result.total_erros_buffer : (result.total_erros || 0);
             const transacoesList = Array.isArray(result.transacoes_bloqueadas) ? result.transacoes_bloqueadas : (Array.isArray(result.transacoes) ? result.transacoes : []);
             const objetosList = Array.isArray(result.objetos_em_falta) ? result.objetos_em_falta : (Array.isArray(result.objetos) ? result.objetos : []);
-            
-            detailsHtml += `
-                <div class="asi-pfcg-result-grid" style="grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; row-gap: 6px; margin-top: 2px;">
-                    ${asiBuildPfcgResultField('Utilizador', u, 'asi-pfcg-result-value--nowrap')}
-                    ${asiBuildPfcgResultField('Ambiente', env)}
-                    ${asiBuildPfcgResultField('Erros no Buffer', totalErros)}
-                </div>
-            `;
-            if (transacoesList.length > 0) {
+
+            if (isDeptoMode) {
+                const totalUsers = result.total_usuarios || 0;
+                const usersWithErr = result.total_usuarios_com_erros || 0;
+                const resumo = Array.isArray(result.usuarios_resumo) ? result.usuarios_resumo : [];
+                const usersErrList = resumo.filter(x => (x.total_erros || 0) > 0);
+                const depShort = depRaw.replace(/\s*\(.*$/, '').trim() || depRaw;
+                detailsHtml += `
+                    <div class="asi-pfcg-result-grid" style="grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: 10px; row-gap: 6px; margin-top: 2px;">
+                        ${asiBuildPfcgResultField('Departamento', depShort, 'asi-pfcg-result-value--nowrap')}
+                        ${asiBuildPfcgResultField('Utilizadores', totalUsers)}
+                        ${asiBuildPfcgResultField('Com Erros', usersWithErr)}
+                        ${asiBuildPfcgResultField('Ambiente', env)}
+                    </div>
+                `;
+                if (usersErrList.length > 0) {
+                    detailsHtml += `
+                        <div style="margin-top: 8px;">
+                            <div style="font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); margin-bottom: 6px;">
+                                Utilizadores com Falhas SU53 (${usersErrList.length}) — clique num utilizador para tratar:
+                            </div>
+                            <div style="display: flex; flex-direction: column; gap: 6px;">
+                                ${usersErrList.map(item => {
+                                    const uid = String(item.usuario || '').trim().toUpperCase();
+                                    const userTcodes = transacoesList.filter(t => String(t.usuario || '').trim().toUpperCase() === uid);
+                                    const userObjs = objetosList.filter(o => String(o.usuario || '').trim().toUpperCase() === uid);
+                                    const summaryLines = [];
+                                    if (userTcodes.length > 0) {
+                                        const tcTags = userTcodes.map(t => `<code style="background:rgba(239,68,68,0.08); color:#dc2626; padding:1px 5px; border-radius:4px; font-weight:700;">${escapeHtml(t.tcode || '')}</code>`).join(' ');
+                                        summaryLines.push(`<div style="display:flex; flex-wrap:wrap; align-items:center; gap:4px; font-size:0.74rem; color:#475569;"><span style="color:#dc2626; font-weight:600;">Transações:</span> ${tcTags}</div>`);
+                                    }
+                                    userObjs.forEach(o => {
+                                        const code = escapeHtml(o.objeto || '');
+                                        const desc = escapeHtml(o.descricao || '');
+                                        summaryLines.push(`<div style="font-size:0.74rem; color:#475569;">• <strong style="color:#b45309;">${code}</strong>${desc ? ` - ${desc}` : ''}</div>`);
+                                    });
+                                    return `
+                                        <div data-agent-action-id="projeto-perfil-su53-user:${escapeHtml(uid)}" style="display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease;" onmouseover="this.style.background='#f8fafc'; this.style.borderColor='#cbd5e1';" onmouseout="this.style.background='#ffffff'; this.style.borderColor='#e2e8f0';" title="Clique para abrir o diagnóstico completo e tratar ${escapeHtml(uid)}">
+                                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.8rem;">
+                                                <span><strong>${escapeHtml(uid)}</strong>${item.nome ? ` <span style="color:#64748b;">— ${escapeHtml(item.nome)}</span>` : ''}</span>
+                                                <span style="font-size: 0.72rem; font-weight: 700; color: #dc2626; white-space: nowrap;">${item.total_transacoes || 0} tcodes · ${item.total_objetos || 0} objetos</span>
+                                            </div>
+                                            ${summaryLines.length ? `<div style="display:flex; flex-direction:column; gap:2px; padding-left:4px;">${summaryLines.join('')}</div>` : ''}
+                                        </div>
+                                    `;
+                                }).join('')}
+                            </div>
+                        </div>
+                    `;
+                }
+            } else {
+                detailsHtml += `
+                    <div class="asi-pfcg-result-grid" style="grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 12px; row-gap: 6px; margin-top: 2px;">
+                        ${asiBuildPfcgResultField('Utilizador', result.usuario || '', 'asi-pfcg-result-value--nowrap')}
+                        ${asiBuildPfcgResultField('Ambiente', env)}
+                        ${asiBuildPfcgResultField('Erros no Buffer', totalErros)}
+                    </div>
+                `;
+            }
+            if (!isDeptoMode && transacoesList.length > 0) {
                 detailsHtml += `
                     <div style="margin-top: 8px;">
                         <div style="font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); margin-bottom: 4px;">
@@ -7394,7 +7582,7 @@
                     </div>
                 `;
             }
-            if (objetosList.length > 0) {
+            if (!isDeptoMode && objetosList.length > 0) {
                 detailsHtml += `
                     <div style="margin-top: 8px;">
                         <div style="font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); margin-bottom: 4px;">
@@ -7493,19 +7681,80 @@
             }
         }
 
+        const isCompactSu53Depto = actionName === 'su53' && result.modo === 'departamento';
+        const headingText = isCompactSu53Depto ? 'Diagnóstico SU53' : label;
+        const noteBlock = (!isCompactSu53Depto && message)
+            ? `<div class="asi-pfcg-result-note" style="margin-top: 4px; margin-bottom: 6px; font-size: 0.80rem; color: var(--text-secondary); line-height: 1.35;">${message}</div>`
+            : '';
+
         return `
             <div class="asi-pfcg-result-card" style="max-width: 580px; width: 100%;">
                 <div class="asi-pfcg-result-heading-row">
-                    <div class="asi-pfcg-result-heading" style="color:${accent}; font-size: 0.88rem;">${escapeHtml(label)}</div>
+                    <div class="asi-pfcg-result-heading" style="color:${accent}; font-size: 0.88rem;">${escapeHtml(headingText)}</div>
                     <span class="asi-pfcg-result-pill ${pillClass}">${statusText}</span>
                 </div>
-                ${message ? `<div class="asi-pfcg-result-note" style="margin-top: 4px; margin-bottom: 6px; font-size: 0.80rem; color: var(--text-secondary); line-height: 1.35;">${message}</div>` : ''}
+                ${noteBlock}
                 <div class="asi-pfcg-result-shell" style="margin-top: 6px; padding-top: 6px;">
                     ${detailsHtml}
                 </div>
             </div>
         `;
     }
+
+    window.asiSyncDeptoSelectionUI = function(el) {
+        const card = el && el.closest ? el.closest('.asi-depto-selector-card') : null;
+        if (!card) return;
+        const cbs = Array.from(card.querySelectorAll('.asi-depto-cb'));
+        const checked = cbs.filter(cb => cb.checked);
+        cbs.forEach(cb => {
+            const lbl = cb.closest('.asi-depto-card');
+            if (!lbl) return;
+            lbl.style.background = cb.checked ? '#eff6ff' : '#ffffff';
+            lbl.style.borderColor = cb.checked ? '#2563eb' : '#e2e8f0';
+            lbl.style.boxShadow = cb.checked ? '0 0 0 1px rgba(37, 99, 235, 0.25)' : 'none';
+            const nameEl = lbl.querySelector('.asi-depto-name');
+            if (nameEl) nameEl.style.color = cb.checked ? '#1d4ed8' : '#1e293b';
+        });
+        const countEl = card.querySelector('.asi-depto-selected-count');
+        if (countEl) countEl.textContent = `${checked.length} selecionado${checked.length === 1 ? '' : 's'}`;
+        const toggleBtn = card.querySelector('.asi-depto-toggle-all');
+        if (toggleBtn) toggleBtn.textContent = (cbs.length > 0 && checked.length === cbs.length) ? 'Desselecionar tudo' : 'Selecionar tudo';
+        const runBtn = card.querySelector('.asi-depto-run-btn');
+        if (runBtn) {
+            const isSu53 = card.dataset.su53Mode === '1';
+            const baseLabel = isSu53 ? 'Executar SU53' : 'Analisar selecionados';
+            runBtn.textContent = checked.length > 0 ? `${baseLabel} (${checked.length})` : baseLabel;
+            runBtn.disabled = checked.length === 0;
+            runBtn.style.opacity = checked.length === 0 ? '0.5' : '1';
+            runBtn.style.cursor = checked.length === 0 ? 'not-allowed' : 'pointer';
+        }
+    };
+
+    window.asiToggleAllDeptoCards = function(btn) {
+        const card = btn && btn.closest ? btn.closest('.asi-depto-selector-card') : null;
+        if (!card) return;
+        const cbs = Array.from(card.querySelectorAll('.asi-depto-cb'));
+        const allChecked = cbs.length > 0 && cbs.every(cb => cb.checked);
+        cbs.forEach(cb => { cb.checked = !allChecked; });
+        window.asiSyncDeptoSelectionUI(btn);
+    };
+
+    window.asiRunSelectedDeptos = async function(btn) {
+        const card = btn && btn.closest ? btn.closest('.asi-depto-selector-card') : null;
+        if (!card) return;
+        const selected = Array.from(card.querySelectorAll('.asi-depto-cb:checked')).map(cb => cb.value.trim()).filter(Boolean);
+        if (!selected.length) return;
+        const isSu53 = card.dataset.su53Mode === '1';
+        const joined = selected.join(',');
+        const labelText = selected.length === 1 ? selected[0] : `${selected.length} departamentos (${selected.slice(0, 3).join(', ')}${selected.length > 3 ? '...' : ''})`;
+        asiAppendMessage(asiCreateMessage('user', labelText));
+        if (isSu53) {
+            asiProjetoPerfilDeptoForSu53 = false;
+            await asiStartProjetoPerfilJob('su53', `Diagnóstico SU53 (${asiProjetoPerfilSu53Env}) — ${labelText}`, { departamento: joined, environment: asiProjetoPerfilSu53Env });
+        } else {
+            await asiStartProjetoPerfilJob('departamento', `Análise de Departamento: ${selected[0]}`, { departamento: selected[0], subacao: 'analisar' });
+        }
+    };
 
     let asiProjetoPerfilPollingTimer = null;
     let asiProjetoPerfilPollingInFlight = false;
@@ -7554,6 +7803,13 @@
                     }
 
                     if (data.state === 'pending' || data.state === 'running') {
+                        const elapsed = Date.now() - startedAt;
+                        const activeIdx = data.state === 'pending' ? 0 : (elapsed > 7000 ? 2 : 1);
+                        asiUpdateMessage(messageId, {
+                            processingSteps: asiGetStepsForAction(actionName, label, activeIdx),
+                            isThinkingOnly: true,
+                            isProcessing: true
+                        });
                         return;
                     }
 
@@ -7576,18 +7832,31 @@
                     const resultHtml = asiBuildProjetoPerfilResultHtml(actionName, result, label);
 
                     const followActions = [];
-                    if (actionName === 'su53' && (
-                        (Array.isArray(result.transacoes_bloqueadas) && result.transacoes_bloqueadas.length > 0) ||
-                        (Array.isArray(result.objetos_em_falta) && result.objetos_em_falta.length > 0)
-                    )) {
+                    if (actionName === 'su53' && result.modo !== 'departamento') {
+                        const tcCount = Array.isArray(result.transacoes_bloqueadas) ? result.transacoes_bloqueadas.length : 0;
+                        const objCount = Array.isArray(result.objetos_em_falta) ? result.objetos_em_falta.length : 0;
                         const targetUser = result.usuario || '';
-                        followActions.push({
-                            id: `projeto-perfil-atribuir-su53:${targetUser}`,
-                            label: 'Atribuir Objetos / Funções em Falta',
-                            icon: 'lightning',
-                            prompt: `Quero atribuir as funções e objetos de autorização em falta para o utilizador ${targetUser}.`,
-                            followupText: `A processar a atribuição das funções e objetos de autorização em falta para ${targetUser}...`
-                        });
+                        if (tcCount > 0) {
+                            followActions.push({
+                                id: `projeto-perfil-atribuir-su53:${targetUser}:transacoes`,
+                                label: `Atribuir Transações (${tcCount})`,
+                                icon: 'lightning'
+                            });
+                        }
+                        if (objCount > 0) {
+                            followActions.push({
+                                id: `projeto-perfil-atribuir-su53:${targetUser}:objetos`,
+                                label: `Atribuir Objetos (${objCount})`,
+                                icon: 'shield'
+                            });
+                        }
+                        if (tcCount > 0 && objCount > 0) {
+                            followActions.push({
+                                id: `projeto-perfil-atribuir-su53:${targetUser}:ambos`,
+                                label: 'Atribuir Tudo',
+                                icon: 'check'
+                            });
+                        }
                     }
 
                     followActions.push(
@@ -7612,7 +7881,7 @@
                         html: resultHtml,
                         isProcessing: false,
                         isThinkingOnly: false,
-                        wide: false,
+                        wide: actionName === 'departamento' && result.subacao === 'listar',
                         actions: followActions,
                         actionLevel: 1
                     });
@@ -7621,9 +7890,16 @@
                     asiUpdateComposerState();
 
                     if (actionName === 'departamento' && result.subacao === 'listar') {
+                        const isSu53Depto = asiProjetoPerfilDeptoForSu53;
                         setTimeout(() => {
-                            asiAppendMessage(asiCreateMessage('assistant', 'Qual o departamento que quer processar? (Pode clicar numa opção acima ou escrever o nome do departamento):'));
-                            asiConversationState = { ...asiConversationState, awaitingInput: ASI_PROJETO_PERFIL_DEPTO_INPUT, isBusy: false };
+                            asiAppendMessage(asiCreateMessage('assistant', isSu53Depto
+                                ? 'Qual o departamento para diagnóstico SU53? (Pode clicar numa opção acima ou escrever o nome do departamento):'
+                                : 'Qual o departamento que quer processar? (Pode clicar numa opção acima ou escrever o nome do departamento):'));
+                            asiConversationState = {
+                                ...asiConversationState,
+                                awaitingInput: isSu53Depto ? ASI_PROJETO_PERFIL_SU53_DEPTO_INPUT : ASI_PROJETO_PERFIL_DEPTO_INPUT,
+                                isBusy: false
+                            };
                             asiUpdateComposerState();
                             const { input } = asiGetElements();
                             if (input) input.focus();
@@ -7656,7 +7932,8 @@
 
         const processingMessage = asiCreateMessage('assistant', '', {
             isThinkingOnly: true,
-            isProcessing: true
+            isProcessing: true,
+            processingSteps: asiGetStepsForAction(actionName, label, 0)
         });
         asiAppendMessage(processingMessage);
         asiConversationState = { ...asiConversationState, awaitingInput: '', isBusy: true };
@@ -10659,10 +10936,20 @@
         if (asiConversationState.awaitingInput === ASI_PROJETO_PERFIL_SU53_USER_INPUT) {
             const u = rawMessage.toUpperCase().trim();
             if (!u || u === '*' || u === 'TODOS') {
-                await asiStartProjetoPerfilJob('su53', 'Diagnóstico SU53 Geral', { username: '*' });
+                await asiStartProjetoPerfilJob('su53', `Diagnóstico SU53 Geral (${asiProjetoPerfilSu53Env})`, { username: '*', environment: asiProjetoPerfilSu53Env });
                 return;
             }
-            await asiStartProjetoPerfilJob('su53', `Diagnóstico SU53: ${u}`, { username: u });
+            await asiStartProjetoPerfilJob('su53', `Diagnóstico SU53 (${asiProjetoPerfilSu53Env}): ${u}`, { username: u, environment: asiProjetoPerfilSu53Env });
+            return;
+        }
+        if (asiConversationState.awaitingInput === ASI_PROJETO_PERFIL_SU53_DEPTO_INPUT) {
+            const dep = rawMessage.trim();
+            asiProjetoPerfilDeptoForSu53 = false;
+            if (!dep) {
+                asiAppendMessage(asiCreateMessage('assistant', 'Por favor, indique o nome ou número do departamento para diagnóstico SU53.'));
+                return;
+            }
+            await asiStartProjetoPerfilJob('su53', `Diagnóstico SU53 (${asiProjetoPerfilSu53Env}) — ${dep}`, { departamento: dep, environment: asiProjetoPerfilSu53Env });
             return;
         }
         if (asiConversationState.awaitingInput === ASI_USER_CREATE_PERNR_INPUT) {
@@ -12022,6 +12309,87 @@
             return;
         }
 
+        if (typeof actionId === 'string' && actionId.indexOf('projeto-perfil-su53-env:') === 0) {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            const envSel = actionId.replace('projeto-perfil-su53-env:', '').trim().toUpperCase();
+            asiProjetoPerfilSu53Env = envSel === 'QAD' ? 'QAD' : 'PRD';
+            asiProjetoPerfilDeptoForSu53 = false;
+            asiAppendMessage(asiCreateMessage('user', `Ambiente: ${asiProjetoPerfilSu53Env}`));
+            asiAppendMessage(asiCreateMessage('assistant', `Como deseja executar o diagnóstico SU53 em ${asiProjetoPerfilSu53Env}?`, {
+                breadcrumb: ['Projeto', 'Projeto Perfil de Autorização', 'SU53', asiProjetoPerfilSu53Env],
+                actions: [
+                    { id: 'projeto-perfil-su53-utilizador', label: 'Por Utilizador', icon: 'user-plus' },
+                    { id: 'projeto-perfil-su53-departamento', label: 'Por Departamento', icon: 'layers' },
+                    {
+                        id: 'projeto-perfil-autorizacao',
+                        label: 'Voltar ao Projeto Perfil',
+                        icon: 'authorization',
+                        prompt: 'Quero voltar ao menu Projeto Perfil de Autorização.',
+                        followupText: 'Escolha uma opção de Projeto Perfil de Autorização:',
+                        followupActionsSource: 'children'
+                    }
+                ],
+                selectionGroupKey: 'projeto-perfil-su53-mode'
+            }));
+            asiConversationState = { ...asiConversationState, awaitingInput: '', isBusy: false };
+            asiUpdateComposerState();
+            return;
+        }
+
+        if (actionId === 'projeto-perfil-su53-utilizador') {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            asiProjetoPerfilDeptoForSu53 = false;
+            asiAppendMessage(asiCreateMessage('user', 'Quero fazer o diagnóstico SU53 por utilizador.'));
+            asiAppendMessage(asiCreateMessage('assistant', `Indique o utilizador para diagnóstico SU53 em ${asiProjetoPerfilSu53Env} (deixe em branco ou digite * para todos os erros SU53 registados hoje):`, {
+                breadcrumb: ['Projeto', 'Projeto Perfil de Autorização', 'SU53', asiProjetoPerfilSu53Env, 'Por Utilizador']
+            }));
+            asiConversationState = { ...asiConversationState, awaitingInput: ASI_PROJETO_PERFIL_SU53_USER_INPUT, isBusy: false };
+            asiUpdateComposerState();
+            const { input } = asiGetElements();
+            if (input) input.focus();
+            return;
+        }
+
+        if (actionId === 'projeto-perfil-su53-departamento') {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            asiProjetoPerfilDeptoForSu53 = true;
+            asiAppendMessage(asiCreateMessage('user', `Quero fazer o diagnóstico SU53 por departamento (${asiProjetoPerfilSu53Env}).`));
+            await asiStartProjetoPerfilJob('departamento', `Departamentos para Diagnóstico SU53 (${asiProjetoPerfilSu53Env})`, { subacao: 'listar' });
+            return;
+        }
+
+        if (typeof actionId === 'string' && actionId.indexOf('projeto-perfil-su53-user:') === 0) {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            const u = actionId.replace('projeto-perfil-su53-user:', '').trim();
+            asiAppendMessage(asiCreateMessage('user', `Diagnóstico SU53 individual (${asiProjetoPerfilSu53Env}): ${u}`));
+            await asiStartProjetoPerfilJob('su53', `Diagnóstico SU53 (${asiProjetoPerfilSu53Env}): ${u}`, { username: u, environment: asiProjetoPerfilSu53Env });
+            return;
+        }
+
+        if (typeof actionId === 'string' && actionId.indexOf('projeto-perfil-depto:') === 0) {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            const dep = actionId.replace('projeto-perfil-depto:', '').trim();
+            asiAppendMessage(asiCreateMessage('user', dep));
+            if (asiProjetoPerfilDeptoForSu53) {
+                asiProjetoPerfilDeptoForSu53 = false;
+                await asiStartProjetoPerfilJob('su53', `Diagnóstico SU53 (${asiProjetoPerfilSu53Env}) — ${dep}`, { departamento: dep, environment: asiProjetoPerfilSu53Env });
+            } else {
+                await asiStartProjetoPerfilJob('departamento', `Análise de Departamento: ${dep}`, { departamento: dep, subacao: 'analisar' });
+            }
+            return;
+        }
+
+        if (typeof actionId === 'string' && actionId.indexOf('projeto-perfil-atribuir-su53:') === 0) {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            const parts = actionId.replace('projeto-perfil-atribuir-su53:', '').split(':');
+            const u = (parts[0] || '').trim();
+            const modo = (parts[1] || 'ambos').trim().toLowerCase();
+            const modoLabel = modo === 'transacoes' ? 'transações' : (modo === 'objetos' ? 'objetos' : 'transações e objetos');
+            asiAppendMessage(asiCreateMessage('user', `Atribuir ${modoLabel} em falta para ${u} (${asiProjetoPerfilSu53Env})`));
+            await asiStartProjetoPerfilJob('atribuir_su53', `Atribuição SU53 (${modoLabel} · ${asiProjetoPerfilSu53Env}): ${u}`, { username: u, environment: asiProjetoPerfilSu53Env, subacao: modo });
+            return;
+        }
+
         const action = asiFindQuickAction(actionId, salsaAgentActions);
         if (!action) return;
 
@@ -12178,14 +12546,6 @@
             asiUpdateComposerState();
             const { input } = asiGetElements();
             if (input) input.focus();
-            return;
-        }
-
-        if (typeof actionId === 'string' && actionId.indexOf('projeto-perfil-depto:') === 0) {
-            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
-            const dep = actionId.replace('projeto-perfil-depto:', '').trim();
-            asiAppendMessage(asiCreateMessage('user', dep));
-            await asiStartProjetoPerfilJob('departamento', `Análise de Departamento: ${dep}`, { departamento: dep, subacao: 'analisar' });
             return;
         }
 
@@ -12542,6 +12902,7 @@
 
         if (action.id === 'projeto-perfil-departamento') {
             if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            asiProjetoPerfilDeptoForSu53 = false;
             asiAppendMessage(asiCreateMessage('user', action.prompt));
             asiStartProjetoPerfilJob('departamento', 'Departamentos do Projeto Perfil', { subacao: 'listar' });
             return;
@@ -12578,12 +12939,26 @@
 
         if (action.id === 'projeto-perfil-su53') {
             if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            asiProjetoPerfilDeptoForSu53 = false;
             asiAppendMessage(asiCreateMessage('user', action.prompt));
-            asiAppendMessage(asiCreateMessage('assistant', 'Indique o utilizador para diagnóstico SU53 (deixe em branco ou digite * para todos os erros SU53 registados hoje):'));
-            asiConversationState = { ...asiConversationState, awaitingInput: ASI_PROJETO_PERFIL_SU53_USER_INPUT, isBusy: false };
+            asiAppendMessage(asiCreateMessage('assistant', 'Em qual ambiente pretende verificar os erros SU53?', {
+                breadcrumb: ['Projeto', 'Projeto Perfil de Autorização', 'SU53'],
+                actions: [
+                    { id: 'projeto-perfil-su53-env:PRD', label: 'PRD', icon: 'shield' },
+                    { id: 'projeto-perfil-su53-env:QAD', label: 'QAD', icon: 'shield' },
+                    {
+                        id: 'projeto-perfil-autorizacao',
+                        label: 'Voltar ao Projeto Perfil',
+                        icon: 'authorization',
+                        prompt: 'Quero voltar ao menu Projeto Perfil de Autorização.',
+                        followupText: 'Escolha uma opção de Projeto Perfil de Autorização:',
+                        followupActionsSource: 'children'
+                    }
+                ],
+                selectionGroupKey: 'projeto-perfil-su53-env'
+            }));
+            asiConversationState = { ...asiConversationState, awaitingInput: '', isBusy: false };
             asiUpdateComposerState();
-            const { input } = asiGetElements();
-            if (input) input.focus();
             return;
         }
 
@@ -14079,7 +14454,11 @@
             const isCaAcessos = salsaEligibleProcesses.some(p => processLower.includes(p)) || processLower.includes('acessos') || processLower === '28790';
             const isIzProject = (ticketKey.startsWith('IZ-') || (t.project || '').toUpperCase().includes('IZ'));
             const isEvolutiveSupplier = String(t.supplier || '').trim().toLowerCase() === 'evolutive';
+            const isProjectType = String(t.ticket_type || '').trim().toLowerCase() === 'project';
+            const isAbapSupplier = String(t.supplier || '').trim().toLowerCase() === 'abap';
+            const hasSapDevLink = Array.isArray(t.linked_keys) && t.linked_keys.some(k => String(k || '').trim().toUpperCase().startsWith('SAP-'));
             const isEligibleSalsaAgent = isClaytonAssignee && isCaAcessos && isIzProject && isEvolutiveSupplier;
+            const isEligibleAbapDevCreate = isClaytonAssignee && isIzProject && isProjectType && isAbapSupplier && !hasSapDevLink;
 
             let salsaAgentBtn = '';
             if (isEligibleSalsaAgent) {
@@ -14095,6 +14474,20 @@
                             onclick="openSalsaDiagnosticModal('${escapeHtml(ticketKey)}', '${escapeHtml(t.summary.replace(/'/g, "\\'"))}')"
                             title="Agente IA: Diagnóstico e pré-classificação passiva (Fase 1)"
                             style="display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; font-size: 11px; font-weight: 700; border-radius: 6px; ${salsaBtnBg} color: #ffffff; border: none; cursor: pointer; vertical-align: middle; margin-left: 6px; transition: transform 0.15s ease;"
+                            onmouseover="this.style.transform='scale(1.05)'"
+                            onmouseout="this.style.transform='scale(1)'">
+                        <span style="font-size: 11px;">🤖</span>
+                        <span>Agente IA</span>
+                    </button>
+                `;
+            } else if (isEligibleAbapDevCreate) {
+                salsaAgentBtn = `
+                    <button type="button" class="salsa-agent-btn salsa-agent-btn--abap-dev"
+                            data-ticket-key="${escapeHtml(ticketKey)}"
+                            data-ticket-summary="${escapeHtml(t.summary)}"
+                            onclick="openAbapDevTicketModal('${escapeHtml(ticketKey)}', '${escapeHtml(t.summary.replace(/'/g, "\\'"))}')"
+                            title="Sem ticket SAP - Desenvolvimento linkado. Clique para criar e linkar no Jira."
+                            style="display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; font-size: 11px; font-weight: 700; border-radius: 6px; background: linear-gradient(135deg, #ef4444, #dc2626); box-shadow: 0 2px 5px rgba(239, 68, 68, 0.3); color: #ffffff; border: none; cursor: pointer; vertical-align: middle; margin-left: 6px; transition: transform 0.15s ease;"
                             onmouseover="this.style.transform='scale(1.05)'"
                             onmouseout="this.style.transform='scale(1)'">
                         <span style="font-size: 11px;">🤖</span>
@@ -17769,6 +18162,159 @@
         }
 
     }
+
+    window.closeAbapDevTicketModal = function() {
+        const modal = document.getElementById('abap-dev-ticket-modal');
+        if (modal) modal.style.display = 'none';
+    };
+
+    window.openAbapDevTicketModal = async function(ticketKey, summary) {
+        let modal = document.getElementById('abap-dev-ticket-modal');
+        if (!modal) {
+            modal = document.createElement('div');
+            modal.id = 'abap-dev-ticket-modal';
+            modal.style.cssText = 'position:fixed; inset:0; background:rgba(15,23,42,0.55); z-index:9999; display:none; align-items:center; justify-content:center; padding:16px;';
+            modal.innerHTML = `
+                <div style="background:#ffffff; border-radius:14px; width:100%; max-width:620px; box-shadow:0 20px 50px rgba(15,23,42,0.28); overflow:hidden; display:flex; flex-direction:column;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; padding:14px 18px; background:linear-gradient(135deg,#ef4444,#dc2626); color:#ffffff;">
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <span style="font-size:16px;">🤖</span>
+                            <div>
+                                <div style="font-weight:700; font-size:14px;">Criar Ticket em SAP - Desenvolvimento</div>
+                                <div id="abap-dev-modal-subtitle" style="font-size:11.5px; opacity:0.9;"></div>
+                            </div>
+                        </div>
+                        <button type="button" onclick="closeAbapDevTicketModal()" style="background:rgba(255,255,255,0.18); border:none; color:#ffffff; width:28px; height:28px; border-radius:8px; cursor:pointer; font-weight:700; font-size:14px;">✕</button>
+                    </div>
+                    <div style="padding:16px 18px; display:flex; flex-direction:column; gap:12px;">
+                        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+                            <div>
+                                <label style="display:block; font-size:11.5px; font-weight:700; color:#475569; margin-bottom:4px;">Tipo de Ticket (Projeto SAP)</label>
+                                <select id="abap-dev-modal-issuetype" style="width:100%; padding:7px 10px; border:1px solid #cbd5e1; border-radius:8px; font-size:13px; color:#1e293b; background:#fff;">
+                                    <option value="13345" selected>Tarefa</option>
+                                    <option value="13347">Épico</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label style="display:block; font-size:11.5px; font-weight:700; color:#475569; margin-bottom:4px;">Responsável Desenvolvimento</label>
+                                <select id="abap-dev-modal-assignee" style="width:100%; padding:7px 10px; border:1px solid #cbd5e1; border-radius:8px; font-size:13px; color:#1e293b; background:#fff;">
+                                    <option value="712020:73648ec7-d178-4a46-9323-f36042ecdc28" selected>Marinho Pereira</option>
+                                    <option value="">Não atribuído</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div>
+                            <label style="display:block; font-size:11.5px; font-weight:700; color:#475569; margin-bottom:4px;">Sumário</label>
+                            <input id="abap-dev-modal-summary" type="text" style="width:100%; padding:8px 10px; border:1px solid #cbd5e1; border-radius:8px; font-size:13px; color:#1e293b; box-sizing:border-box;">
+                        </div>
+                        <div>
+                            <label style="display:block; font-size:11.5px; font-weight:700; color:#475569; margin-bottom:4px;">Descrição</label>
+                            <textarea id="abap-dev-modal-description" rows="7" style="width:100%; padding:8px 10px; border:1px solid #cbd5e1; border-radius:8px; font-size:12.5px; color:#1e293b; font-family:inherit; resize:vertical; box-sizing:border-box;"></textarea>
+                        </div>
+                        <div id="abap-dev-modal-feedback" style="display:none; padding:9px 12px; border-radius:8px; font-size:12.5px;"></div>
+                    </div>
+                    <div style="display:flex; align-items:center; justify-content:flex-end; gap:8px; padding:12px 18px; border-top:1px solid #e2e8f0; background:#f8fafc;">
+                        <button type="button" onclick="closeAbapDevTicketModal()" style="padding:7px 14px; border:1px solid #cbd5e1; background:#ffffff; color:#334155; border-radius:8px; font-size:12.5px; font-weight:600; cursor:pointer;">Cancelar</button>
+                        <button type="button" id="abap-dev-modal-submit" style="padding:7px 16px; border:none; background:linear-gradient(135deg,#ef4444,#dc2626); color:#ffffff; border-radius:8px; font-size:12.5px; font-weight:700; cursor:pointer;">Criar e Linkar Ticket SAP</button>
+                    </div>
+                </div>
+            `;
+            modal.addEventListener('click', (ev) => {
+                if (ev.target === modal) window.closeAbapDevTicketModal();
+            });
+            document.body.appendChild(modal);
+        }
+
+        const subEl = document.getElementById('abap-dev-modal-subtitle');
+        const sumEl = document.getElementById('abap-dev-modal-summary');
+        const descEl = document.getElementById('abap-dev-modal-description');
+        const fbEl = document.getElementById('abap-dev-modal-feedback');
+        const submitBtn = document.getElementById('abap-dev-modal-submit');
+        const issueTypeEl = document.getElementById('abap-dev-modal-issuetype');
+        const assigneeEl = document.getElementById('abap-dev-modal-assignee');
+
+        if (subEl) subEl.textContent = `Origem: ${ticketKey} (Project · ABAP · Sem ticket SAP linkado)`;
+        if (sumEl) sumEl.value = summary || '';
+        if (descEl) descEl.value = `A carregar descrição de ${ticketKey}...`;
+        if (fbEl) { fbEl.style.display = 'none'; fbEl.innerHTML = ''; }
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Criar e Linkar Ticket SAP';
+        }
+        modal.style.display = 'flex';
+
+        try {
+            const resp = await fetch(`/api/jira/tickets/${encodeURIComponent(ticketKey)}/details`);
+            const data = await resp.json().catch(() => ({}));
+            const rawDesc = String(data.description || '').trim();
+            if (descEl) {
+                descEl.value = rawDesc
+                    ? `Ticket de origem: ${ticketKey}\n\n${rawDesc}`
+                    : `Ticket de origem: ${ticketKey}`;
+            }
+        } catch (e) {
+            if (descEl) descEl.value = `Ticket de origem: ${ticketKey}`;
+        }
+
+        if (submitBtn) {
+            submitBtn.onclick = async () => {
+                const cleanSum = String(sumEl ? sumEl.value : '').trim();
+                const cleanDesc = String(descEl ? descEl.value : '').trim();
+                const issueTypeId = issueTypeEl ? issueTypeEl.value : '13345';
+                const assigneeId = assigneeEl ? (assigneeEl.value || null) : null;
+
+                if (!cleanSum) {
+                    if (fbEl) {
+                        fbEl.style.display = 'block';
+                        fbEl.style.background = '#fef2f2';
+                        fbEl.style.color = '#b91c1c';
+                        fbEl.textContent = 'O sumário é obrigatório.';
+                    }
+                    return;
+                }
+
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'A criar no Jira...';
+                if (fbEl) { fbEl.style.display = 'none'; }
+
+                try {
+                    const res = await fetch(`/api/jira/tickets/${encodeURIComponent(ticketKey)}/create-dev-ticket`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                        body: JSON.stringify({
+                            summary: cleanSum,
+                            description: cleanDesc,
+                            issue_type_id: issueTypeId,
+                            assignee_account_id: assigneeId
+                        })
+                    });
+                    const payload = await res.json().catch(() => ({}));
+                    if (!res.ok || !payload.ok) {
+                        throw new Error(payload.detail || payload.message || `Erro HTTP ${res.status}`);
+                    }
+                    if (fbEl) {
+                        fbEl.style.display = 'block';
+                        fbEl.style.background = '#ecfdf5';
+                        fbEl.style.color = '#047857';
+                        fbEl.innerHTML = `✓ Ticket <a href="${escapeHtml(payload.url || '#')}" target="_blank" style="font-weight:700; color:#047857; text-decoration:underline;">${escapeHtml(payload.key || '')}</a> criado em SAP - Desenvolvimento e linkado a <strong>${escapeHtml(ticketKey)}</strong>.`;
+                    }
+                    submitBtn.textContent = `Criado: ${payload.key || 'OK'}`;
+                    if (typeof loadJiraTickets === 'function') {
+                        loadJiraTickets(true);
+                    }
+                } catch (err) {
+                    if (fbEl) {
+                        fbEl.style.display = 'block';
+                        fbEl.style.background = '#fef2f2';
+                        fbEl.style.color = '#b91c1c';
+                        fbEl.textContent = `Erro ao criar ticket: ${err.message || err}`;
+                    }
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = 'Criar e Linkar Ticket SAP';
+                }
+            };
+        }
+    };
 
     loadJobs().then(() => {
         startPolling();

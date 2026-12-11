@@ -78,12 +78,15 @@ def run_cli(args_list: list[str] | None = None) -> int:
                 target_env=args.environment,
                 tcode_atribuir=args.tcode_atribuir if args.tcode_atribuir else None,
                 caminho_excel=args.caminho_excel,
+                departamento=args.departamento if args.departamento else None,
             )
         elif args.action == "atribuir_su53":
+            modo_su53 = args.subacao if args.subacao in ("transacoes", "objetos", "ambos") else "ambos"
             result = atribuir_objetos_e_funcoes_su53(
                 username=args.username,
                 target_env=args.environment,
                 caminho_excel=args.caminho_excel,
+                tipo_atualizacao=modo_su53,
             )
         else:
             result = {"ok": False, "message": f"Ação desconhecida: {args.action}"}

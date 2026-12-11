@@ -895,3 +895,95 @@ def clean_excel_leading_spaces(file_path: str) -> None:
         print(f"[EXCEL CLEAN ERROR] Erro ao processar/limpar espaços de {file_path}: {e}")
 
 
+def _text_to_adf(text: str) -> dict:
+    """Converte texto simples em documento ADF (Atlassian Document Format) para Jira API v3."""
+    lines = str(text or "").splitlines()
+    content = []
+    for line in lines:
+        if line.strip():
+            content.append({
+                "type": "paragraph",
+                "content": [{"type": "text", "text": line}],
+            })
+        else:
+            content.append({"type": "paragraph", "content": []})
+    if not content:
+        content.append({"type": "paragraph", "content": []})
+    return {"type": "doc", "version": 1, "content": content}
+
+
+def create_sap_dev_ticket(
+    source_ticket_key: str,
+    summary: str,
+    description: str = "",
+    issue_type_id: str = "13345",
+    assignee_account_id: str | None = None,
+    project_key: str = "SAP",
+    link_type: str = "Linking",
+) -> dict:
+    """Cria um ticket no projeto SAP - Desenvolvimento e cria link com o ticket IZ de origem."""
+    jira_base = _get_jira_base_url()
+    jira_email = os.getenv("JIRA_EMAIL", "").strip()
+    jira_token = os.getenv("JIRA_TOKEN", "").strip()
+    jira_api_path = os.getenv("JIRA_DADOS_HASH", "rest/api/3").strip().strip("/")
+
+    if not jira_base or not jira_email or not jira_token:
+        raise RuntimeError("Credenciais JIRA não configuradas no servidor.")
+
+    source_key = str(source_ticket_key or "").strip().upper()
+    clean_summary = str(summary or "").strip()
+    if not source_key:
+        raise ValueError("Chave do ticket de origem é obrigatória.")
+    if not clean_summary:
+        raise ValueError("O sumário do ticket de desenvolvimento é obrigatório.")
+
+    auth = (jira_email, jira_token)
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+
+    fields: dict = {
+        "project": {"key": str(project_key or "SAP").strip().upper()},
+        "issuetype": {"id": str(issue_type_id or "13345").strip()},
+        "summary": clean_summary,
+    }
+    if str(description or "").strip():
+        fields["description"] = _text_to_adf(description)
+    if assignee_account_id and str(assignee_account_id).strip():
+        fields["assignee"] = {"accountId": str(assignee_account_id).strip()}
+
+    create_url = f"{jira_base}/{jira_api_path}/issue"
+    resp = _JIRA_SESSION.post(create_url, auth=auth, headers=headers, json={"fields": fields}, timeout=20)
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(f"Erro ao criar ticket no Jira ({resp.status_code}): {resp.text[:400]}")
+
+    created = resp.json() or {}
+    new_key = str(created.get("key") or "").strip().upper()
+    if not new_key:
+        raise RuntimeError("Jira não devolveu a chave do ticket criado.")
+
+    link_ok = False
+    link_error = ""
+    try:
+        link_url = f"{jira_base}/{jira_api_path}/issueLink"
+        link_payload = {
+            "type": {"name": link_type},
+            "inwardIssue": {"key": new_key},
+            "outwardIssue": {"key": source_key},
+        }
+        link_resp = _JIRA_SESSION.post(link_url, auth=auth, headers=headers, json=link_payload, timeout=15)
+        if link_resp.status_code in (200, 201, 204):
+            link_ok = True
+        else:
+            link_error = f"HTTP {link_resp.status_code}: {link_resp.text[:250]}"
+    except Exception as exc_link:
+        link_error = str(exc_link)
+
+    return {
+        "ok": True,
+        "key": new_key,
+        "url": f"{jira_base}/browse/{new_key}",
+        "linked_to": source_key,
+        "link_ok": link_ok,
+        "link_error": link_error,
+    }
+
+

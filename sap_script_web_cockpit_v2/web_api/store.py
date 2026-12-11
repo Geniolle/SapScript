@@ -2128,3 +2128,29 @@ def get_transacao_by_processo(categoria_sap: str) -> str:
                 return transacao
 
     return ""
+
+
+def append_jira_ticket_linked_key(ticket_key: str, linked_key: str) -> list[str]:
+    """Adiciona uma chave linkada (ex.: SAP-170) ao campo linked_keys do ticket em jira_tickets."""
+    tk = str(ticket_key or "").strip().upper()
+    lk = str(linked_key or "").strip().upper()
+    if not tk or not lk:
+        return []
+    with get_connection() as conn:
+        row = conn.execute("SELECT linked_keys FROM jira_tickets WHERE key = ?", (tk,)).fetchone()
+        existing: list[str] = []
+        if row and row["linked_keys"]:
+            try:
+                parsed = json.loads(row["linked_keys"])
+                if isinstance(parsed, list):
+                    existing = [str(x).strip().upper() for x in parsed if str(x).strip()]
+            except Exception:
+                existing = []
+        if lk not in existing:
+            existing.append(lk)
+        conn.execute(
+            "UPDATE jira_tickets SET linked_keys = ? WHERE key = ?",
+            (json.dumps(existing, ensure_ascii=False), tk),
+        )
+        conn.commit()
+    return existing

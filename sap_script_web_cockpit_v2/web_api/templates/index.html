@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=20261016">
   <link rel="manifest" href="/static/site.webmanifest?v=20261016">
   <meta name="theme-color" content="#0b0f1a">
-  <link rel="stylesheet" href="/static/styles.css?v=11">
+  <link rel="stylesheet" href="/static/styles.css?v=13">
   <style>
     /* Campos clicáveis: mão (pointer). Desativados ficam com cursor normal. */
     select:not(:disabled),
@@ -1050,6 +1050,21 @@
           <span class="nav-item-icon">🎫</span>
           <span class="nav-item-text">Tickets</span>
         </a>
+        <a class="nav-item" id="nav-item-agent-salsa-it" onclick="switchView('agent-salsa-it')" title="Agente Salsa IT">
+          <span class="nav-item-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="7" y="7" width="10" height="10" rx="3"></rect>
+              <path d="M12 3v2.5"></path>
+              <path d="M12 18.5V21"></path>
+              <path d="M6.5 12H4"></path>
+              <path d="M20 12h-2.5"></path>
+              <circle cx="10" cy="11" r="0.9" fill="currentColor" stroke="none"></circle>
+              <circle cx="14" cy="11" r="0.9" fill="currentColor" stroke="none"></circle>
+              <path d="M10 14c.6.45 1.27.67 2 .67s1.4-.22 2-.67"></path>
+            </svg>
+          </span>
+          <span class="nav-item-text">Agente Salsa IT</span>
+        </a>
         <div class="nav-sub-wrapper">
           <a class="nav-item-toggle" id="nav-sap-toggle" onclick="toggleSapMenu()" title="SAP">
             <span class="nav-item-icon" style="font-size: 0.95rem;">⚡</span>
@@ -1069,21 +1084,6 @@
             </div>
           </div>
         </div>
-        <a class="nav-item" id="nav-item-agent-salsa-it" onclick="switchView('agent-salsa-it')" title="Agente Salsa IT">
-          <span class="nav-item-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="7" y="7" width="10" height="10" rx="3"></rect>
-              <path d="M12 3v2.5"></path>
-              <path d="M12 18.5V21"></path>
-              <path d="M6.5 12H4"></path>
-              <path d="M20 12h-2.5"></path>
-              <circle cx="10" cy="11" r="0.9" fill="currentColor" stroke="none"></circle>
-              <circle cx="14" cy="11" r="0.9" fill="currentColor" stroke="none"></circle>
-              <path d="M10 14c.6.45 1.27.67 2 .67s1.4-.22 2-.67"></path>
-            </svg>
-          </span>
-          <span class="nav-item-text">Agente Salsa IT</span>
-        </a>
         <a class="nav-item" id="nav-item-sap-debugger" onclick="switchView('sap-debugger')" title="SAP AI Debugger">
           <span class="nav-item-icon" aria-hidden="true">🪲</span>
           <span class="nav-item-text">SAP AI Debugger</span>
@@ -2286,7 +2286,7 @@
     };
   </script>
   <script src="/static/js/cockpit.core.js?v=p5k"></script>
-  <script src="/static/js/cockpit.agent.js?v=salsa_v72"></script>
+  <script src="/static/js/cockpit.agent.js?v=salsa_v86"></script>
   <script src="/static/js/cockpit.debugger.js?v=1"></script>
 
   <!-- ══ Modal: Criar/Editar Regra de Contexto ══ -->

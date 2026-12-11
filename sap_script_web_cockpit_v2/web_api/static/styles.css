@@ -775,6 +775,110 @@ input, select {
   align-items: flex-start;
 }
 
+.agent-salsa-message-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: 100%;
+}
+
+.agent-salsa-message-row--user {
+  justify-content: flex-end;
+}
+
+.agent-salsa-message-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-salsa-message-body--user {
+  align-items: flex-end;
+}
+
+.agent-salsa-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 34px;
+  margin-top: 2px;
+  box-shadow: 0 4px 10px rgba(15, 23, 42, 0.08);
+}
+
+.agent-salsa-avatar svg {
+  width: 18px;
+  height: 18px;
+}
+
+.agent-salsa-avatar--agent {
+  background: linear-gradient(135deg, #2563eb, #0284c7);
+  color: #ffffff;
+  border: 1px solid rgba(37, 99, 235, 0.25);
+}
+
+.agent-salsa-avatar--user {
+  background: #dbeafe;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+/* Live step checklist card while Agente Salsa IT is processing */
+.asi-steps-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 14px;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 260px;
+  max-width: 440px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+
+.asi-step-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  font-size: 0.88rem;
+  line-height: 1.38;
+}
+
+.asi-step-item--active {
+  color: #0f172a;
+  font-weight: 500;
+}
+
+.asi-step-item--pending {
+  color: #64748b;
+  font-weight: 400;
+}
+
+.asi-step-item--done {
+  color: #475569;
+  font-weight: 400;
+}
+
+.asi-step-icon {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.asi-step-icon--spin svg {
+  animation: spin 0.9s linear infinite;
+}
+
 .agent-salsa-message-label {
   margin: 0;
   font-size: 0.72rem;
