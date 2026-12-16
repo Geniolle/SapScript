@@ -28,10 +28,24 @@ Em qualquer pedido para aceder ao SAP em qualquer mandante/ambiente, usar direta
 
 As validações SAP devem ser feitas em modo somente leitura. Nunca alterar funções, atribuições, utilizadores ou outros dados SAP sem um pedido explícito e específico do utilizador.
 
+### Proibição Obrigatória — `S_TABU_DIS` e `S_TABU_NAM` (Compliance EWA S4P 11.2.5.2.1)
+
+- **NUNCA** atribuir, sugerir ou gerar em Excel (`PFCG_AUTHORITY`, `OBJETOS ATUALIZADOS`, `CUA_ADICIONAR`) os objetos **`S_TABU_DIS`** ou **`S_TABU_NAM`** em funções com o padrão **`Z_*_TABLE_VIEW`** (ex.: `Z_SALES_TABLE_VIEW`, `Z_ACCOUNT_TABLE_VIEW`, `Z_ARTICLE_TABLE_VIEW`, `Z_PURCHASE_TABLE_VIEW`).
+- **NUNCA** atribuir **`S_TABU_DIS`** com `DICBERCLS = *` ou `ACTVT = *`/`02` em funções base/genéricas do projeto (ex.: `Z_BASIS_BASE`).
+- Se uma análise ou erro SU53 envolver `S_TABU_DIS` ou `S_TABU_NAM` (especialmente apontando `Z_*_TABLE_VIEW`), bloquear a recomendação/automação, sinalizar a violação da regra EWA S4P 11.2.5.2.1 e indicar que **só podem ser atribuídos manualmente pela equipa de autorizações SAP**.
+
 ## Posição da janela SAP GUI
 
 Sempre que uma sessão SAP GUI for aberta ou trazida para primeiro plano, restaurar a
 janela e posicioná-la na metade esquerda do ecrã, salvo indicação diferente do utilizador.
+
+## Pré-requisito Obrigatório para SAP GUI (Parâmetro RZ11 `sapgui/user_scripting`)
+
+Antes de realizar qualquer operação ou abertura via **SAP GUI**:
+
+1. Validar primeiro via **RFC** se o parâmetro de perfil RZ11 **`sapgui/user_scripting`** está ativo (`TRUE`) no ambiente-alvo (ex.: `sap_rfc.sap_gui_scripting_cli --environment <ENV>`).
+2. Se não estiver ativo, ativá-lo via **RFC** e confirmar que a alteração foi gravada com sucesso.
+3. Só depois da alteração confirmada/gravada, tentar abrir ou conectar à sessão via **SAP GUI** (usando `sap_session.py` e as credenciais do `.env`).
 
 ## Consulta de Processos em Estrutura.md
 
