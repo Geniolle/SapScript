@@ -57,6 +57,8 @@
     const ASI_PROJETO_PERFIL_SU53_DEPTO_INPUT = 'projeto_perfil_su53_depto_input';
     let asiProjetoPerfilDeptoForSu53 = false;
     let asiProjetoPerfilSu53Env = 'PRD';
+    const ASI_CONFIG_SU53_USER_INPUT = 'config_su53_user_input';
+    let asiConfigSu53Env = 'PRD';
     // Sistema SAP escolhido para os procedimentos PFCG (DEV/QAD/PRD/CUA).
     let asiPfcgSystem = 'PRD';
     let asiObycPollingTimer = null;
@@ -915,6 +917,13 @@
                             prompt: 'Quero voltar ao menu principal.'
                         }
                     ]
+                },
+                {
+                    id: 'config-su53',
+                    label: 'SU53',
+                    icon: 'shield',
+                    prompt: 'Quero realizar diagnóstico SU53',
+                    children: []
                 }
             ]
         },
@@ -7967,6 +7976,281 @@
         }
     }
 
+    let asiConfigSu53PollingTimer = null;
+    let asiConfigSu53PollingInFlight = false;
+
+    function asiStopConfigSu53Polling() {
+        if (asiConfigSu53PollingTimer) {
+            clearInterval(asiConfigSu53PollingTimer);
+            asiConfigSu53PollingTimer = null;
+        }
+        asiConfigSu53PollingInFlight = false;
+    }
+
+    function asiBuildConfigSu53ResultHtml(result, label) {
+        asiEnsurePfcgResultStyles();
+        if (!result) {
+            return '<div class="asi-pfcg-result-card" style="max-width: 600px;"><p style="margin: 0; font-size: 0.82rem; color: #64748b;">Consulta concluída sem dados.</p></div>';
+        }
+        const isOk = result.ok !== false && result.status !== 'ERRO';
+        const pillClass = isOk ? 'asi-pfcg-result-pill--success' : 'asi-pfcg-result-pill--warning';
+        const accent = isOk ? '#16a34a' : '#d97706';
+        const statusText = escapeHtml(result.status || (isOk ? 'SUCESSO' : 'ATENÇÃO'));
+        const u = escapeHtml(result.usuario || '*');
+        const env = escapeHtml(result.target_env || asiConfigSu53Env || 'PRD');
+        const totalErros = result.total_erros_buffer !== undefined ? result.total_erros_buffer : (result.total_erros || 0);
+        const userSap = result.utilizador_sap || null;
+        const nomeUser = escapeHtml(result.nome_utilizador || (userSap && userSap.nome) || '');
+        const deptoSap = escapeHtml((userSap && userSap.departamento) || '');
+        let estadoSap = 'N/A';
+        if (userSap) {
+            estadoSap = userSap.existe ? (userSap.bloqueado ? 'Bloqueado' : 'Ativo') : 'Não existe';
+        }
+        const totalRoles = result.total_roles_utilizador !== undefined ? result.total_roles_utilizador : 0;
+        const transacoesList = Array.isArray(result.transacoes_bloqueadas) ? result.transacoes_bloqueadas : [];
+        const objetosList = Array.isArray(result.objetos_em_falta) ? result.objetos_em_falta : [];
+        const headingFull = nomeUser ? `${label} — ${nomeUser}` : label;
+
+        let detailsHtml = `
+            <div class="asi-pfcg-result-grid" style="grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: 10px; row-gap: 6px; margin-top: 2px;">
+                ${asiBuildPfcgResultField('Utilizador', u, 'asi-pfcg-result-value--nowrap')}
+                ${asiBuildPfcgResultField('Ambiente', env)}
+                ${asiBuildPfcgResultField('Estado SAP', estadoSap)}
+                ${asiBuildPfcgResultField('Erros Buffer', totalErros)}
+            </div>
+        `;
+
+        if (nomeUser || deptoSap) {
+            detailsHtml += `<div style="margin-top: 6px; font-size: 0.78rem; color: #1e293b;"><strong>Nome:</strong> ${nomeUser || '—'}${deptoSap ? ` <span style="color:#64748b;">(${deptoSap})</span>` : ''}</div>`;
+        }
+
+        if (u !== '*' && totalRoles > 0) {
+            detailsHtml += `<div style="margin-top: 5px; font-size: 0.74rem; color: #475569;"><strong>Roles atribuídas no SAP (${env}):</strong> ${totalRoles}</div>`;
+        }
+
+        if (transacoesList.length > 0) {
+            detailsHtml += `
+                <div style="margin-top: 8px;">
+                    <div style="font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); margin-bottom: 4px;">
+                        Transações Bloqueadas (${transacoesList.length}):
+                    </div>
+                    <div style="display: flex; flex-direction: column; gap: 5px;">
+                        ${transacoesList.map(t => {
+                            const rolesSap = Array.isArray(t.roles_sap) ? t.roles_sap : [];
+                            const rolesHtml = rolesSap.length > 0
+                                ? `<div style="margin-top: 3px; font-size: 0.73rem; color: #0369a1;"><strong>Roles no SAP (AGR_TCODES):</strong> ${rolesSap.map(r => `<code style="background:rgba(2,132,199,0.08); padding:1px 4px; border-radius:4px;">${escapeHtml(r.role || '')}</code>${r.utilizador_possui ? ' <span style="color:#16a34a; font-weight:700;">(já possui)</span>' : ''}`).join(', ')}</div>`
+                                : `<div style="margin-top: 3px; font-size: 0.72rem; color: #64748b;">Nenhuma role encontrada em AGR_TCODES (${env}).</div>`;
+                            return `
+                                <div style="padding: 6px 8px; background: rgba(239, 68, 68, 0.05); border: 1px solid rgba(239, 68, 68, 0.18); border-radius: 6px; font-size: 0.8rem;">
+                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                                        <span style="font-family: monospace; font-weight: 700; color: #dc2626;">${escapeHtml(t.tcode || '')}${t.descricao ? ` <span style="font-family: inherit; font-weight: 500; color: #475569;">- ${escapeHtml(t.descricao)}</span>` : ''}</span>
+                                        <span style="font-size: 0.72rem; color: #64748b; white-space: nowrap;">(RC=${escapeHtml(String(t.rc || ''))})</span>
+                                    </div>
+                                    ${rolesHtml}
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>
+                </div>
+            `;
+        }
+
+        if (objetosList.length > 0) {
+            detailsHtml += `
+                <div style="margin-top: 8px;">
+                    <div style="font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); margin-bottom: 4px;">
+                        Objetos em Falta (${objetosList.length}):
+                    </div>
+                    <div style="display: flex; flex-direction: column; gap: 6px;">
+                        ${objetosList.map(o => {
+                            const rolesSap = Array.isArray(o.roles_sap) ? o.roles_sap : [];
+                            const secWarn = o.proibido_seguranca
+                                ? `<div style="margin-top: 3px; font-size: 0.72rem; color: #dc2626; font-weight: 700;">⚠ Objeto sensível/crítico — revisão manual na PFCG.</div>`
+                                : '';
+                            const rolesHtml = rolesSap.length > 0
+                                ? `<div style="margin-top: 3px; font-size: 0.73rem; color: #0369a1;"><strong>Roles SAP com ${escapeHtml(o.aplicacao || '')}:</strong> ${rolesSap.slice(0, 5).map(r => `<code style="background:rgba(2,132,199,0.08); padding:1px 4px; border-radius:4px;">${escapeHtml(r.role || '')}</code>${r.utilizador_possui ? ' <span style="color:#16a34a; font-weight:700;">(possui)</span>' : ''}`).join(', ')}</div>`
+                                : '';
+                            return `
+                                <div style="padding: 7px 9px; background: rgba(245, 158, 11, 0.06); border: 1px solid rgba(245, 158, 11, 0.22); border-radius: 6px; font-size: 0.78rem;">
+                                    ${o.aplicacao ? `<div style="font-size: 0.75rem; font-weight: 700; color: #1e293b; margin-bottom: 2px;">Aplicação: ${escapeHtml(o.aplicacao)}${o.nome_aplicacao ? ` - ${escapeHtml(o.nome_aplicacao)}` : ''}</div>` : ''}
+                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                                        <span><strong style="color: #b45309;">${escapeHtml(o.objeto || '')}</strong>${o.descricao ? ` <span style="color:#475569;">- ${escapeHtml(o.descricao)}</span>` : ''}</span>
+                                        <span style="font-size: 0.72rem; color: #64748b;">(RC=${escapeHtml(String(o.rc || ''))})</span>
+                                    </div>
+                                    ${o.campos_formatados ? `<div style="font-size: 0.73rem; color: #475569; margin-top: 2px;">• <strong>Campos:</strong> <code>${escapeHtml(o.campos_formatados)}</code></div>` : ''}
+                                    ${o.data_hora ? `<div style="font-size: 0.72rem; color: #64748b; margin-top: 1px;">• Horário: ${escapeHtml(o.data_hora)}</div>` : ''}
+                                    ${secWarn}
+                                    ${rolesHtml}
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>
+                </div>
+            `;
+        }
+
+        if (transacoesList.length === 0 && objetosList.length === 0) {
+            detailsHtml += `<div style="margin-top: 8px; padding: 8px 10px; background: rgba(34, 197, 94, 0.06); border: 1px solid rgba(34, 197, 94, 0.2); border-radius: 6px; font-size: 0.8rem; color: #15803d;">✓ Nenhum erro de autorização SU53 encontrado para <strong>${u}</strong> em <strong>${env}</strong>.</div>`;
+        }
+
+        return `
+            <div class="asi-pfcg-result-card" style="max-width: 600px; width: 100%;">
+                <div class="asi-pfcg-result-heading-row">
+                    <div class="asi-pfcg-result-heading" style="color:${accent}; font-size: 0.88rem;">${escapeHtml(headingFull)}</div>
+                    <span class="asi-pfcg-result-pill ${pillClass}">${statusText}</span>
+                </div>
+                <div class="asi-pfcg-result-shell" style="margin-top: 6px; padding-top: 6px;">
+                    ${detailsHtml}
+                </div>
+            </div>
+        `;
+    }
+
+    async function asiPollConfigSu53Job(jobId, messageId, label) {
+        const startedAt = Date.now();
+        asiStopConfigSu53Polling();
+
+        return new Promise((resolve) => {
+            asiConfigSu53PollingTimer = setInterval(async () => {
+                if (asiConfigSu53PollingInFlight) return;
+                if ((Date.now() - startedAt) >= 120000) {
+                    asiStopConfigSu53Polling();
+                    asiUpdateMessage(messageId, {
+                        text: `O processo ${label} está a demorar mais do que o esperado.`,
+                        html: asiBuildPfcgErrorHtml(`O processo ${label} excedeu o tempo limite.`, 'Verifique se o worker Windows está ativo.'),
+                        isProcessing: false,
+                        isThinkingOnly: false
+                    });
+                    asiConversationState = { ...asiConversationState, isBusy: false };
+                    asiUpdateComposerState();
+                    resolve();
+                    return;
+                }
+
+                asiConfigSu53PollingInFlight = true;
+                try {
+                    const response = await fetch(`/api/salsa-it-agent/config-su53/${encodeURIComponent(jobId)}`, {
+                        headers: { Accept: 'application/json' }
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        throw new Error((data && data.detail) || `Erro HTTP ${response.status}`);
+                    }
+                    const state = String(data.state || 'pending').toLowerCase();
+                    if (state === 'pending' || state === 'running') {
+                        const elapsedSec = (Date.now() - startedAt) / 1000;
+                        const activeIdx = state === 'pending' ? 0 : Math.min(3, 1 + Math.floor(elapsedSec / 3));
+                        asiUpdateMessage(messageId, {
+                            processingSteps: [
+                                { text: 'Validar ligação RFC ao SAP', state: activeIdx > 0 ? 'done' : 'active' },
+                                { text: 'Consultar buffer SU53 no SAP', state: activeIdx > 1 ? 'done' : (activeIdx === 1 ? 'active' : 'pending') },
+                                { text: 'Consultar USR02 / AGR_USERS / AGR_TCODES', state: activeIdx > 2 ? 'done' : (activeIdx === 2 ? 'active' : 'pending') },
+                                { text: 'Preparar diagnóstico SAP', state: activeIdx === 3 ? 'active' : 'pending' }
+                            ]
+                        });
+                        return;
+                    }
+
+                    asiStopConfigSu53Polling();
+                    if (state !== 'succeeded') {
+                        asiUpdateMessage(messageId, {
+                            text: `Erro ao executar ${label}.`,
+                            html: asiBuildPfcgErrorHtml(`Erro ao executar ${label}.`, data.message || ''),
+                            isProcessing: false,
+                            isThinkingOnly: false
+                        });
+                        asiConversationState = { ...asiConversationState, isBusy: false };
+                        asiUpdateComposerState();
+                        resolve();
+                        return;
+                    }
+
+                    const result = data.result || {};
+                    const resultHtml = asiBuildConfigSu53ResultHtml(result, label);
+                    asiUpdateMessage(messageId, {
+                        text: result.message || `Diagnóstico ${label} concluído.`,
+                        html: resultHtml,
+                        isProcessing: false,
+                        isThinkingOnly: false,
+                        actions: [
+                            { id: 'config-su53-nova', label: 'Nova Consulta SU53', icon: 'shield' },
+                            { id: 'config-su53-voltar', label: 'Voltar às Configurações', icon: 'settings' },
+                            { ...ASI_MAIN_MENU_ACTION, prompt: 'Quero voltar ao menu principal.' }
+                        ],
+                        actionLevel: 1
+                    });
+                    asiConversationState = { ...asiConversationState, isBusy: false, awaitingInput: '' };
+                    asiUpdateComposerState();
+                    resolve();
+                } catch (error) {
+                    asiStopConfigSu53Polling();
+                    asiUpdateMessage(messageId, {
+                        text: `Erro ao consultar estado de ${label}.`,
+                        html: asiBuildPfcgErrorHtml(`Erro ao consultar estado de ${label}.`, error.message || ''),
+                        isProcessing: false,
+                        isThinkingOnly: false
+                    });
+                    asiConversationState = { ...asiConversationState, isBusy: false };
+                    asiUpdateComposerState();
+                    resolve();
+                } finally {
+                    asiConfigSu53PollingInFlight = false;
+                }
+            }, 1000);
+        });
+    }
+
+    async function asiStartConfigSu53Job(username, environment) {
+        if (!(await asiEnsureWorkerOnlineOrWarn())) return;
+        if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+        const uClean = String(username || '*').trim().toUpperCase() || '*';
+        const envClean = ['PRD', 'QAD', 'DEV'].includes(String(environment || 'PRD').trim().toUpperCase())
+            ? String(environment || 'PRD').trim().toUpperCase()
+            : 'PRD';
+        const label = `Diagnóstico SU53 SAP (${envClean}): ${uClean}`;
+
+        const processingMessage = asiCreateMessage('assistant', '', {
+            breadcrumb: ['Configurações', 'SU53', envClean],
+            isThinkingOnly: true,
+            isProcessing: true,
+            processingSteps: [
+                { text: 'Validar ligação RFC ao SAP', state: 'active' },
+                { text: 'Consultar buffer SU53 no SAP', state: 'pending' },
+                { text: 'Consultar USR02 / AGR_USERS / AGR_TCODES', state: 'pending' },
+                { text: 'Preparar diagnóstico SAP', state: 'pending' }
+            ]
+        });
+        asiAppendMessage(processingMessage);
+        asiConversationState = { ...asiConversationState, awaitingInput: '', isBusy: true };
+        asiUpdateComposerState();
+
+        try {
+            const response = await fetch('/api/salsa-it-agent/config-su53', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({ username: uClean, environment: envClean })
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error((data && data.detail) || `Erro HTTP ${response.status}`);
+            }
+            const jobId = data && typeof data.job_id === 'string' ? data.job_id.trim() : '';
+            if (!jobId) {
+                throw new Error('Resposta do backend sem job_id.');
+            }
+            await asiPollConfigSu53Job(jobId, processingMessage.id, label);
+        } catch (error) {
+            asiUpdateMessage(processingMessage.id, {
+                text: `Não foi possível iniciar ${label}.`,
+                html: asiBuildPfcgErrorHtml(`Não foi possível iniciar ${label}.`, error.message || ''),
+                isProcessing: false,
+                isThinkingOnly: false
+            });
+            asiConversationState = { ...asiConversationState, isBusy: false };
+            asiUpdateComposerState();
+        }
+    }
+
     async function asiStartUserCreateHrLookup(pernr) {
         if (!(await asiEnsureWorkerOnlineOrWarn())) return;
         const { input } = asiGetElements();
@@ -10952,6 +11236,12 @@
             await asiStartProjetoPerfilJob('su53', `Diagnóstico SU53 (${asiProjetoPerfilSu53Env}) — ${dep}`, { departamento: dep, environment: asiProjetoPerfilSu53Env });
             return;
         }
+        if (asiConversationState.awaitingInput === ASI_CONFIG_SU53_USER_INPUT) {
+            const u = rawMessage.toUpperCase().trim();
+            const target = (!u || u === '*' || u === 'TODOS') ? '*' : u;
+            await asiStartConfigSu53Job(target, asiConfigSu53Env);
+            return;
+        }
         if (asiConversationState.awaitingInput === ASI_USER_CREATE_PERNR_INPUT) {
             const pernr = rawMessage.replace(/\D/g, '');
             if (!pernr || pernr.length > 8) {
@@ -12309,6 +12599,47 @@
             return;
         }
 
+        if (typeof actionId === 'string' && actionId.indexOf('config-su53-env:') === 0) {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            const envSel = actionId.replace('config-su53-env:', '').trim().toUpperCase();
+            asiConfigSu53Env = ['PRD', 'QAD', 'DEV'].includes(envSel) ? envSel : 'PRD';
+            asiAppendMessage(asiCreateMessage('user', `Ambiente: ${asiConfigSu53Env}`));
+            asiAppendMessage(asiCreateMessage('assistant', `Indique o utilizador SAP para diagnóstico SU53 em ${asiConfigSu53Env}`, {
+                breadcrumb: ['Configurações', 'SU53', asiConfigSu53Env]
+            }));
+            asiConversationState = { ...asiConversationState, awaitingInput: ASI_CONFIG_SU53_USER_INPUT, isBusy: false };
+            asiUpdateComposerState();
+            const { input } = asiGetElements();
+            if (input) input.focus();
+            return;
+        }
+
+        if (actionId === 'config-su53-nova') {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            asiAppendMessage(asiCreateMessage('user', 'Nova consulta SU53 (Configurações).'));
+            asiAppendMessage(asiCreateMessage('assistant', 'Em qual ambiente SAP pretende consultar a SU53?', {
+                breadcrumb: ['Configurações', 'SU53'],
+                actions: [
+                    { id: 'config-su53-env:PRD', label: 'PRD', icon: 'shield' },
+                    { id: 'config-su53-env:QAD', label: 'QAD', icon: 'shield' },
+                    { id: 'config-su53-env:DEV', label: 'DEV', icon: 'shield' },
+                    { id: 'config-su53-voltar', label: 'Voltar às Configurações', icon: 'settings' }
+                ],
+                selectionGroupKey: 'config-su53-env'
+            }));
+            asiConversationState = { ...asiConversationState, awaitingInput: '', isBusy: false };
+            asiUpdateComposerState();
+            return;
+        }
+
+        if (actionId === 'config-su53-voltar') {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            asiAppendMessage(asiCreateMessage('user', 'Voltar às Configurações.'));
+            asiPresentConfiguracoesMenu();
+            asiUpdateComposerState();
+            return;
+        }
+
         if (typeof actionId === 'string' && actionId.indexOf('projeto-perfil-su53-env:') === 0) {
             if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
             const envSel = actionId.replace('projeto-perfil-su53-env:', '').trim().toUpperCase();
@@ -12934,6 +13265,24 @@
             if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
             asiAppendMessage(asiCreateMessage('user', action.prompt));
             asiStartProjetoPerfilJob('corrigir', 'Correção de Sincronização Posterior', { assumir_sim: true });
+            return;
+        }
+
+        if (action.id === 'config-su53') {
+            if (asiChatMockTimer) { clearTimeout(asiChatMockTimer); asiChatMockTimer = null; }
+            asiAppendMessage(asiCreateMessage('user', action.prompt));
+            asiAppendMessage(asiCreateMessage('assistant', 'Em qual ambiente SAP pretende consultar a SU53?', {
+                breadcrumb: ['Configurações', 'SU53'],
+                actions: [
+                    { id: 'config-su53-env:PRD', label: 'PRD', icon: 'shield' },
+                    { id: 'config-su53-env:QAD', label: 'QAD', icon: 'shield' },
+                    { id: 'config-su53-env:DEV', label: 'DEV', icon: 'shield' },
+                    { id: 'config-su53-voltar', label: 'Voltar às Configurações', icon: 'settings' }
+                ],
+                selectionGroupKey: 'config-su53-env'
+            }));
+            asiConversationState = { ...asiConversationState, awaitingInput: '', isBusy: false };
+            asiUpdateComposerState();
             return;
         }
 

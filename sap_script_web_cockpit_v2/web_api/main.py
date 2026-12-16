@@ -3728,6 +3728,58 @@ def api_salsa_it_projeto_perfil_job(action: str, job_id: str) -> JSONResponse:
     return _json_no_store({"state": "succeeded", "result": result})
 
 
+class SalsaItConfigSu53Request(BaseModel):
+    username: str = "*"
+    environment: str = "PRD"
+
+
+@app.post("/api/salsa-it-agent/config-su53")
+def api_salsa_it_config_su53(payload: SalsaItConfigSu53Request | None = None) -> JSONResponse:
+    req = payload or SalsaItConfigSu53Request()
+    env_clean = str(req.environment or "PRD").strip().upper()
+    if env_clean not in ("PRD", "QAD", "DEV"):
+        env_clean = "PRD"
+    job_params = {
+        "username": str(req.username or "*").strip(),
+        "environment": env_clean,
+    }
+    try:
+        job = create_job("config_su53_diagnostico", job_params)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return _json_no_store({"job_id": job["id"], "state": job["state"]})
+
+
+@app.get("/api/salsa-it-agent/config-su53/{job_id}")
+def api_salsa_it_config_su53_job(job_id: str) -> JSONResponse:
+    try:
+        job = get_job(job_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} não encontrado.")
+    if job.get("task") != "config_su53_diagnostico":
+        raise HTTPException(status_code=400, detail=f"O job {job_id} não pertence a config_su53_diagnostico.")
+
+    state = str(job.get("state") or "pending")
+    if state in {"pending", "running"}:
+        return _json_no_store({"state": state})
+    if state != "succeeded":
+        err_msg = str(job.get("status") or job.get("log") or "Diagnóstico SU53 (Configurações) falhou.")
+        return _json_no_store({"state": "failed", "message": err_msg})
+
+    status_raw = str(job.get("status") or "").strip()
+    try:
+        result = json.loads(status_raw) if status_raw else None
+    except Exception:
+        result = None
+
+    if not isinstance(result, dict):
+        return _json_no_store({"state": "failed", "message": "Resultado retornado não é um objeto JSON válido."})
+    return _json_no_store({"state": "succeeded", "result": result})
+
+
 @app.post("/api/sap-agent/chat")
 def api_sap_agent_chat(request: SapAgentChatRequest) -> dict[str, Any]:
     """Conversação interativa com o Gemini com base no contexto do ticket e nos sinais SAP extraídos."""

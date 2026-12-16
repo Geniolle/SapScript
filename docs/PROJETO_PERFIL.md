@@ -1317,3 +1317,26 @@ A **FASE 4** orquestra a sincronização das Composite Roles e Single Roles da s
    - A indisponibilidade ou falha de conexão de um ambiente (ex.: QAS/QAD offline) **NÃO bloqueia** o processamento, auditoria ou atualização nos ambientes disponíveis (ex.: PRD online).
    - O STATUS funcional de um departamento na folha `CONTROLO` (ex.: `PROCESSADO_COM_PENDENCIAS`) é independente das colunas de marcação por ambiente (`DEV`, `QAS`, `PRD`). Flags de ambientes já validados (como `PRD = X`) permanecem intactos.
 
+---
+
+## 25. Regra Obrigatória de Segurança SAP — Proibição de `S_TABU_DIS` e `S_TABU_NAM` em `Z_*_TABLE_VIEW` (Compliance EWA S4P)
+
+### 1. Proibição Explícita
+- Os objetos de autorização **`S_TABU_DIS`** e **`S_TABU_NAM`** **NÃO podem ser atribuídos** a funções com o padrão **`Z_*_TABLE_VIEW`** (como `Z_SALES_TABLE_VIEW`, `Z_ACCOUNT_TABLE_VIEW`, `Z_ARTICLE_TABLE_VIEW`, `Z_PURCHASE_TABLE_VIEW` ou qualquer nova função `Z_*_TABLE_VIEW`).
+- É igualmente **proibido** atribuir **`S_TABU_DIS`** com **`DICBERCLS = *`** ou **`ACTVT = *` / `02`** em funções base/genéricas do projeto (ex.: `Z_BASIS_BASE`).
+- Estes objetos exigem **revisão e atribuição estritamente manual** pela equipa de autorizações SAP (nunca via automação/script).
+
+### 2. Contexto e Motivo (Compliance EWA S4P)
+- No relatório mensal de monitorização SAP (**EWA S4P, secção 11.2.5.2.1 — Users Authorized to Change or Display all Tables**), a combinação de transações de leitura/manutenção de tabelas (`SE16`, `SE16N`, `SE17`, `SM30`, `SM31`) com autorizações amplas de acesso a tabelas (`S_TABU_DIS` / `S_TABU_NAM`) gera **alerta crítico (vermelho)** de segurança em produção.
+- As funções `Z_*_TABLE_VIEW` estão associadas a múltiplas Composite Roles e utilizadores de negócio; adicionar `S_TABU_DIS` ou `S_TABU_NAM` nestas funções propaga exposição indevida em massa.
+
+### 3. Comportamento Obrigatório do Agente e Scripts (Análise, Propostas e SU53)
+- Sempre que surgir um erro SU53, pedido de ajuste de perfil ou análise envolvendo **`S_TABU_DIS`** ou **`S_TABU_NAM`**:
+  - **NUNCA** sugerir, gerar em Excel (`PFCG_AUTHORITY`, `OBJETOS ATUALIZADOS`, `CUA_ADICIONAR`) nem aplicar via RFC esses objetos em nenhuma função `Z_*_TABLE_VIEW` (nem `S_TABU_DIS` com `DICBERCLS = *` ou `ACTVT = *`/`02` em `Z_BASIS_BASE`).
+  - Caso uma análise aponte uma função `Z_*_TABLE_VIEW` como candidata, o agente/script deve **bloquear a recomendação**, sinalizar a violação desta regra de segurança (EWA S4P 11.2.5.2.1) e exibir a mensagem de que **só podem ser atribuídos manualmente pela equipa de autorizações SAP**.
+- Validações ativas em código:
+  - `Processos/Projeto Autorizações/Pesquisa_Erros_SU53.py` (`validar_restricao_seguranca_objeto`, `enriquecer_objeto_com_proposta`, `pesquisar_funcoes_objeto_su24`, `diagnosticar_objeto_autorizacao`, `executar_atualizacao_objeto_rfc`).
+  - `sap_rfc/projeto_perfil_service.py` (bloqueio antes de associar à composta e antes de gravar em `PFCG_AUTHORITY`).
+  - `sap_rfc/su53_agent_report.py` (filtragem de candidatas `Z_*_TABLE_VIEW` e recomendação vinculativa de revisão manual).
+
+

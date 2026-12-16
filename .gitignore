@@ -22,6 +22,9 @@ credentials.json
 # Local uploads and temporary files
 Servidor/
 data/*.sqlite3
+data/*.sqlite3-wal
+data/*.sqlite3-shm
+data/*.lock
 sap_script_uploads/
 sap_script_web_cockpit_v2/data/
 *.bak_*

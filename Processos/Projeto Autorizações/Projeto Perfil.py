@@ -243,6 +243,117 @@ except ImportError:
 
 CAMINHO_EXCEL_LOCAL = str(Path(__file__).resolve().parents[2] / "S4H_Perfis de autorização_v1.xlsx")
 CAMINHO_EXCEL_BACKUP_LOCAL = str(Path(__file__).resolve().parents[2] / "output" / "S4H_Perfis de autorização_v1_backup_automatico.xlsx")
+CAMINHO_ESTADO_SYNC_ONEDRIVE = str(Path(__file__).resolve().parents[2] / "output" / ".onedrive_sync_state.json")
+
+
+def calcular_sha256_ficheiro(caminho: str) -> str:
+    """Calcula o hash SHA-256 de um ficheiro em blocos de 64 KB."""
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(caminho, "rb") as f:
+        for bloco in iter(lambda: f.read(65536), b""):
+            h.update(bloco)
+    return h.hexdigest()
+
+
+def validar_integridade_excel(
+    caminho: str,
+    sheets_obrigatorias: Optional[List[str]] = None,
+) -> Tuple[bool, str]:
+    """
+    Valida integridade estrutural de um ficheiro Excel (.xlsx):
+    - existe e tem tamanho > 0;
+    - arquivo ZIP íntegro (testzip() sem ficheiros corrompidos);
+    - abre com openpyxl em modo read_only;
+    - contém todas as sheets obrigatórias.
+    """
+    import zipfile
+    import openpyxl
+
+    p = Path(caminho)
+    if not p.is_file():
+        return False, f"Ficheiro não encontrado: {caminho}"
+    if p.stat().st_size == 0:
+        return False, f"Ficheiro está vazio (tamanho 0): {caminho}"
+
+    try:
+        with zipfile.ZipFile(caminho, "r") as zf:
+            corrompido = zf.testzip()
+            if corrompido is not None:
+                return False, f"Ficheiro ZIP/XLSX corrompido (entrada inválida: {corrompido}): {caminho}"
+    except Exception as e_zip:
+        return False, f"Ficheiro não é um pacote XLSX/ZIP válido: {e_zip}"
+
+    try:
+        wb = openpyxl.load_workbook(caminho, read_only=True)
+        sheets = list(wb.sheetnames)
+        wb.close()
+    except Exception as e_wb:
+        return False, f"Ficheiro não pôde ser aberto pelo openpyxl: {e_wb}"
+
+    obrigatorias = sheets_obrigatorias or ["CONTROLO", "Proposta", "Proposta Ativa"]
+    sheets_norm = {normalizar_texto(s): s for s in sheets}
+    faltantes = [s for s in obrigatorias if normalizar_texto(s) not in sheets_norm]
+    if faltantes:
+        return False, f"Ficheiro não contém as sheets essenciais esperadas: {faltantes}"
+
+    return True, ""
+
+
+def verificar_lock_excel(caminho: str) -> Tuple[bool, str]:
+    """
+    Verifica se o ficheiro Excel está aberto/bloqueado por outro processo ou utilizador:
+    - deteta ficheiro de lock do Excel ('~$<nome>');
+    - testa acesso de leitura/escrita sem modificar conteúdo.
+    Retorna (livre: bool, motivo_bloqueio: str).
+    """
+    p = Path(caminho)
+    lock_file = p.parent / f"~${p.name}"
+    if lock_file.exists():
+        return False, f"Ficheiro parece estar aberto no Excel (lock detetado: {lock_file.name})."
+    try:
+        with open(caminho, "r+b"):
+            pass
+    except PermissionError:
+        return False, f"Ficheiro bloqueado por outro processo (Excel/OneDrive): {caminho}"
+    except OSError as e_os:
+        return False, f"Não foi possível confirmar desbloqueio do ficheiro: {e_os}"
+    return True, ""
+
+
+def _gravar_estado_sync_onedrive(
+    origem_onedrive: str,
+    sha256_origem: str,
+    caminho_estado: Optional[str] = None,
+) -> None:
+    """Regista o hash SHA-256 de baseline do ficheiro OneDrive para controlo de concorrência."""
+    import json
+
+    estado_path = Path(caminho_estado or CAMINHO_ESTADO_SYNC_ONEDRIVE)
+    estado_path.parent.mkdir(parents=True, exist_ok=True)
+    st = os.stat(origem_onedrive)
+    dados_estado = {
+        "origem_onedrive": str(Path(origem_onedrive).resolve()),
+        "sha256_origem": sha256_origem,
+        "mtime_origem": st.st_mtime,
+        "tamanho_origem": st.st_size,
+        "timestamp_sync": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    estado_path.write_text(json.dumps(dados_estado, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _ler_estado_sync_onedrive(caminho_estado: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Lê o estado de baseline do último sync OneDrive, se existir."""
+    import json
+
+    estado_path = Path(caminho_estado or CAMINHO_ESTADO_SYNC_ONEDRIVE)
+    if not estado_path.is_file():
+        return None
+    try:
+        return json.loads(estado_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
 
 
 def obter_caminho_onedrive_oficial() -> Optional[str]:
@@ -276,30 +387,33 @@ def obter_caminho_onedrive_oficial() -> Optional[str]:
 
 def atualizar_excel_local_do_onedrive_seguro(
     caminho_destino: Optional[str] = None,
-    caminho_origem_onedrive: Optional[str] = None
+    caminho_origem_onedrive: Optional[str] = None,
+    caminho_estado: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Atualiza com segurança máxima o Excel local a partir do OneDrive:
-    1. Valida que a origem OneDrive existe.
+    1. Valida que a origem OneDrive existe e está íntegra.
     2. Cria backup timestampado do arquivo local atual em output/.
     3. Confirma que o backup existe e tem tamanho > 0.
-    4. Copia OneDrive -> Local (proibido Local -> OneDrive).
-    5. Valida o novo arquivo local:
-       - existe;
-       - tamanho > 0;
-       - abre com openpyxl;
-       - sheets essenciais estão acessíveis.
+    4. Copia OneDrive -> Local.
+    5. Valida o novo arquivo local (ZIP + openpyxl + sheets essenciais).
+    6. Regista o hash SHA-256 da origem em output/.onedrive_sync_state.json para controlo de concorrência na publicação.
     Retorna (sucesso: bool, mensagem_erro: str).
     """
     import shutil
-    import openpyxl
 
     destino = caminho_destino or CAMINHO_EXCEL_LOCAL
     origem = caminho_origem_onedrive or obter_caminho_onedrive_oficial()
 
-    # 1. Validar que o ficheiro de origem OneDrive existe
+    # 1. Validar que o ficheiro de origem OneDrive existe e está íntegro
     if not origem or not os.path.isfile(origem):
         return False, f"Ficheiro de origem no OneDrive não encontrado ou inacessível: {origem}"
+
+    ok_orig, err_orig = validar_integridade_excel(origem)
+    if not ok_orig:
+        return False, f"Ficheiro de origem no OneDrive inválido: {err_orig}"
+
+    sha_origem = calcular_sha256_ficheiro(origem)
 
     # 2. Criar backup timestampado do ficheiro local atual em output/
     dir_output = Path(__file__).resolve().parents[2] / "output"
@@ -318,34 +432,124 @@ def atualizar_excel_local_do_onedrive_seguro(
         if not backup_ts.is_file() or backup_ts.stat().st_size == 0:
             return False, f"Backup de segurança inválido ou vazio criado em: {backup_ts}"
 
-    # 4. Copiar: OneDrive -> Local (nunca o contrário)
+    # 4. Copiar: OneDrive -> Local
     try:
         shutil.copy2(origem, destino)
     except Exception as e_cp:
         return False, f"Falha ao copiar ficheiro do OneDrive para o destino local: {e_cp}"
 
-    # 6. Validar o novo ficheiro local
-    p_dest = Path(destino)
-    if not p_dest.is_file():
-        return False, f"Ficheiro local não encontrado após a cópia: {destino}"
+    # 5. Validar o novo ficheiro local (ZIP + openpyxl + sheets essenciais)
+    ok_dest, err_dest = validar_integridade_excel(destino)
+    if not ok_dest:
+        return False, f"Ficheiro local copiado falhou validação: {err_dest}"
 
-    if p_dest.stat().st_size == 0:
-        return False, f"Ficheiro local copiado está vazio (tamanho 0): {destino}"
-
+    # 6. Gravar baseline SHA-256 para publicação segura posterior
     try:
-        wb = openpyxl.load_workbook(destino, read_only=True)
-        sheets = wb.sheetnames
-        wb.close()
-    except Exception as e_wb:
-        return False, f"Ficheiro local copiado está corrompido ou não pôde ser aberto pelo openpyxl: {e_wb}"
-
-    sheets_obrigatorias = ["CONTROLO", "Proposta", "Proposta Ativa"]
-    sheets_norm = {normalizar_texto(s): s for s in sheets}
-    faltantes = [s for s in sheets_obrigatorias if normalizar_texto(s) not in sheets_norm]
-    if faltantes:
-        return False, f"Ficheiro local copiado não contém as sheets essenciais esperadas: {faltantes}"
+        _gravar_estado_sync_onedrive(origem, sha_origem, caminho_estado=caminho_estado)
+    except Exception:
+        pass
 
     return True, ""
+
+
+def publicar_excel_local_para_onedrive_seguro(
+    caminho_local: Optional[str] = None,
+    caminho_destino_onedrive: Optional[str] = None,
+    caminho_estado: Optional[str] = None,
+    forcar_sem_baseline: bool = False,
+) -> Tuple[bool, str]:
+    """
+    Publica com segurança controlada o Excel local para o OneDrive/SharePoint (Opção 1):
+    1. Valida integridade completa do ficheiro local (ZIP + openpyxl + sheets obrigatórias).
+    2. Confirma que o destino no OneDrive existe.
+    3. Compara SHA-256: se já for idêntico, não escreve nada (no-op).
+    4. Verifica o baseline SHA-256: se outra pessoa alterou o ficheiro na rede desde o download, ABORTA.
+    5. Verifica locks ('~$...' e acesso exclusivo) para não gravar com o ficheiro aberto.
+    6. Cria backup timestampado do ficheiro atual da rede em output/.
+    7. Copia Local -> OneDrive e valida integridade + SHA-256 pós-cópia (com rollback automático em caso de erro).
+    8. Atualiza o baseline SHA-256.
+    Retorna (sucesso: bool, mensagem: str).
+    """
+    import shutil
+
+    origem_local = caminho_local or CAMINHO_EXCEL_LOCAL
+    destino_rede = caminho_destino_onedrive or obter_caminho_onedrive_oficial()
+
+    # 1. Validar integridade do ficheiro local
+    ok_local, err_local = validar_integridade_excel(origem_local)
+    if not ok_local:
+        return False, f"Publicação abortada — ficheiro local inválido: {err_local}"
+
+    # 2. Validar destino na rede
+    if not destino_rede or not os.path.isfile(destino_rede):
+        return False, f"Publicação abortada — ficheiro de destino no OneDrive não encontrado: {destino_rede}"
+
+    sha_local = calcular_sha256_ficheiro(origem_local)
+    sha_rede_atual = calcular_sha256_ficheiro(destino_rede)
+
+    # 3. Se já forem idênticos, não tocar na rede
+    if sha_local == sha_rede_atual:
+        return True, "Ficheiro da rede já está idêntico ao local; nenhuma publicação necessária."
+
+    # 4. Controlo de concorrência via baseline SHA-256
+    estado = _ler_estado_sync_onedrive(caminho_estado=caminho_estado)
+    if not estado:
+        if not forcar_sem_baseline:
+            return False, (
+                "Publicação abortada — não existe registo de baseline (download prévio do OneDrive). "
+                "Execute primeiro o download do OneDrive para evitar sobrescrever alterações da rede."
+            )
+    else:
+        sha_baseline = str(estado.get("sha256_origem") or "").strip()
+        if sha_baseline and sha_rede_atual != sha_baseline:
+            return False, (
+                "CONFLITO_ONEDRIVE: O ficheiro no OneDrive foi alterado por outra pessoa desde o último download "
+                f"(baseline={sha_baseline[:12]}, atual={sha_rede_atual[:12]}). Publicação abortada para evitar perda de dados."
+            )
+
+    # 5. Verificar se o ficheiro da rede está bloqueado/aberto
+    livre, motivo_lock = verificar_lock_excel(destino_rede)
+    if not livre:
+        return False, f"Publicação abortada — {motivo_lock}"
+
+    # 6. Backup timestampado do ficheiro atual da rede em output/
+    dir_output = Path(__file__).resolve().parents[2] / "output"
+    dir_output.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_rede = dir_output / f"S4H_Perfis_v1_onedrive_pre_publicacao_{timestamp}.xlsx"
+    try:
+        shutil.copy2(destino_rede, backup_rede)
+    except Exception as e_bkp:
+        return False, f"Publicação abortada — falha ao criar backup da rede: {e_bkp}"
+
+    if not backup_rede.is_file() or backup_rede.stat().st_size == 0:
+        return False, f"Publicação abortada — backup da rede inválido ou vazio: {backup_rede}"
+
+    # 7. Copiar Local -> OneDrive e validar integridade + hash pós-publicação (rollback se falhar)
+    try:
+        shutil.copy2(origem_local, destino_rede)
+        ok_pos, err_pos = validar_integridade_excel(destino_rede)
+        sha_pos = calcular_sha256_ficheiro(destino_rede) if ok_pos else ""
+        if not ok_pos or sha_pos != sha_local:
+            shutil.copy2(backup_rede, destino_rede)
+            return False, (
+                f"Publicação revertida automaticamente (rollback via {backup_rede.name}): "
+                f"{err_pos or 'hash SHA-256 divergente após cópia.'}"
+            )
+    except Exception as e_pub:
+        try:
+            shutil.copy2(backup_rede, destino_rede)
+        except Exception:
+            pass
+        return False, f"Falha ao publicar no OneDrive (rollback tentado via {backup_rede.name}): {e_pub}"
+
+    # 8. Atualizar baseline SHA-256 com a versão recém-publicada
+    try:
+        _gravar_estado_sync_onedrive(destino_rede, sha_local, caminho_estado=caminho_estado)
+    except Exception:
+        pass
+
+    return True, f"Publicado com segurança no OneDrive (SHA-256={sha_local[:12]}, backup em {backup_rede.name})."
 
 
 def sincronizar_copia_sharepoint() -> bool:
@@ -8624,15 +8828,25 @@ if __name__ == "__main__":
     parser.add_argument("--audit", dest="audit", action="store_true", help="Executar Auditoria Departamental Pós-Processamento 100%% Read-Only nos departamentos com STATUS=PROCESSADO")
     parser.add_argument("--resumo", dest="resumo", action="store_true", help="Utilizar modo resumo na auditoria pós-processamento")
     parser.add_argument("--reconstruir-proposta-ativa", "--reconstruir-proposta", dest="reconstruir_proposta", action="store_true", help="Reconstruir Funções Individuais da sheet Proposta Ativa a partir das matrizes departamentais e Proposta")
+    parser.add_argument("--baixar-onedrive", dest="baixar_onedrive", action="store_true", help="Baixar/atualizar com segurança o Excel local a partir do OneDrive oficial (com backup e baseline SHA-256)")
+    parser.add_argument("--publicar-onedrive", dest="publicar_onedrive", action="store_true", help="Publicar com segurança o Excel local para o OneDrive (valida integridade, SHA-256 baseline, lock e cria backup)")
     parser.add_argument("--simular", dest="simular", action="store_true", help="Apenas simular a operação sem gravar no Excel")
     parser.add_argument("--yes", "-y", dest="assumir_sim", action="store_true", help="Confirmar automaticamente sem perguntar interativamente")
 
     args = parser.parse_args()
 
+    if args.baixar_onedrive:
+        ok_dl, msg_dl = atualizar_excel_local_do_onedrive_seguro(caminho_destino=args.ficheiro or CAMINHO_EXCEL_LOCAL)
+        if not ok_dl:
+            print(f"[ERRO] Falha ao baixar do OneDrive: {msg_dl}")
+            sys.exit(1)
+        print("[OK] Excel local atualizado com segurança a partir do OneDrive (backup e baseline SHA-256 registados).")
+
     caminho_alvo = args.ficheiro or encontrar_excel_padrao()
 
     # Se foram passados parâmetros de pesquisa direta via CLI:
-    if args.reconstruir_proposta or args.audit or args.controlo or args.proximo or args.departamento is not None or args.cruzar_fontes or args.validar_users_prd or args.verificar_prd or args.comparar_prd or args.role or args.tcode or args.user or args.incorporar_adicionais or args.validar_proposta_tcodes or args.sincronizar_catalogo or args.sincronizar_cua or args.fila_cua or args.atualizar_excel or args.executar_pendencias or args.atribuir_transacao or args.corrigir_posterior:
+    tem_acao_cli = bool(args.reconstruir_proposta or args.audit or args.controlo or args.proximo or args.departamento is not None or args.cruzar_fontes or args.validar_users_prd or args.verificar_prd or args.comparar_prd or args.role or args.tcode or args.user or args.incorporar_adicionais or args.validar_proposta_tcodes or args.sincronizar_catalogo or args.sincronizar_cua or args.fila_cua or args.atualizar_excel or args.executar_pendencias or args.atribuir_transacao or args.corrigir_posterior)
+    if tem_acao_cli:
         if not caminho_alvo:
             print("[ERRO] Erro: Ficheiro Excel não encontrado.")
             sys.exit(1)
@@ -8819,6 +9033,13 @@ if __name__ == "__main__":
                 assumir_sim=args.assumir_sim,
             )
 
-    else:
+    if args.publicar_onedrive:
+        ok_pub, msg_pub = publicar_excel_local_para_onedrive_seguro(caminho_local=caminho_alvo or CAMINHO_EXCEL_LOCAL)
+        if not ok_pub:
+            print(f"[ERRO] {msg_pub}")
+            sys.exit(1)
+        print(f"[OK] {msg_pub}")
+
+    if not tem_acao_cli and not args.baixar_onedrive and not args.publicar_onedrive:
         # Modo interativo padrão
         menu_interativo(args.ficheiro)

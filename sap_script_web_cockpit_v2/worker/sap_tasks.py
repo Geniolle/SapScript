@@ -2645,6 +2645,85 @@ def _run_projeto_perfil_task(action: str, params: dict[str, Any]) -> tuple[str, 
     return json.dumps(payload, ensure_ascii=False), "\n".join(log_lines)
 
 
+def _run_config_su53_task(params: dict[str, Any]) -> tuple[str, str]:
+    """Executa diagnóstico SU53 puro em SAP (Configurações > SU53, sem Excel) via .venv-rfc."""
+    _prepare_project_imports()
+    project_dir = _get_project_dir()
+    rfc_python = (project_dir / RFC_VENV_RELATIVE_PYTHON).resolve()
+    if not rfc_python.exists():
+        raise SapExecutionError(
+            f"Python RFC (.venv-rfc) não encontrado para executar Configurações > SU53: {rfc_python}"
+        )
+
+    username = str(params.get("username") or params.get("user") or "*").strip()
+    environment = str(params.get("environment") or "PRD").strip().upper()
+    if environment not in ("PRD", "QAD", "DEV"):
+        environment = "PRD"
+
+    env = _build_rfc_bridge_env(project_dir)
+    cmd = [
+        str(rfc_python),
+        "-m",
+        "sap_rfc.config_su53_cli",
+        "--user",
+        username,
+        "--env",
+        environment,
+    ]
+
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    try:
+        run = subprocess.run(
+            cmd,
+            cwd=str(project_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+            shell=False,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SapExecutionError("Tempo limite excedido ao executar diagnóstico SU53 (Configurações).") from exc
+    except Exception as exc:
+        raise SapExecutionError(f"Falha ao executar subprocesso SU53 (Configurações): {exc}") from exc
+
+    stdout_raw = (run.stdout or "").strip()
+    stderr_raw = (run.stderr or "").strip()
+    payload: dict[str, Any] = {}
+    if stdout_raw:
+        for line in reversed(stdout_raw.splitlines()):
+            line_str = line.strip()
+            if line_str.startswith("{") and line_str.endswith("}"):
+                try:
+                    payload = json.loads(line_str)
+                    break
+                except Exception:
+                    pass
+
+    if not payload:
+        if run.returncode != 0:
+            err_msg = stderr_raw or stdout_raw or f"Código de saída: {run.returncode}"
+            raise SapExecutionError(f"Diagnóstico SU53 (Configurações) falhou: {err_msg}")
+        payload = {"ok": True, "raw_output": stdout_raw}
+
+    status_tag = payload.get("status") or ("OK" if payload.get("ok") else "ERRO")
+    log_lines = [
+        "Diagnóstico SU53 (Configurações · SAP puro) executado via subprocesso isolado.",
+        f"Utilizador: {username} | Ambiente: {environment}",
+        f"Python RFC: {rfc_python}",
+        f"Status: {status_tag}",
+    ]
+    return json.dumps(payload, ensure_ascii=False), "\n".join(log_lines)
+
+
 def _run_otpm_excel_validate(params: dict[str, Any]) -> tuple[str, str]:
     _prepare_project_imports()
     from pfcg.pfcg_create_rfc_service import validate_otpm_excel_rfc as validate_otpm_excel_via_rfc
@@ -2961,6 +3040,7 @@ TASK_HANDLERS: dict[str, "Any"] = {
     "projeto_perfil_corrigir": lambda job, params: _run_projeto_perfil_task("corrigir", params),
     "projeto_perfil_su53": lambda job, params: _run_projeto_perfil_task("su53", params),
     "projeto_perfil_atribuir_su53": lambda job, params: _run_projeto_perfil_task("atribuir_su53", params),
+    "config_su53_diagnostico": lambda job, params: _run_config_su53_task(params),
 }
 
 

@@ -107,7 +107,96 @@ MAPA_DEPARTAMENTOS_SHEET = {
 OBJETOS_PROIBIDOS_ATUALIZACAO = {
     "M_EINK_FRG",  # Liberação de documentos de compras (estratégia de liberação sensível)
     "F_KNA1_BUK",  # Clientes: autorização para empresas (dados financeiros/controlo por empresa)
+    "S_TABU_DIS",  # Acesso a tabelas (Compliance EWA S4P 11.2.5.2.1 — apenas atribuição manual)
+    "S_TABU_NAM",  # Acesso a tabelas por nome (Compliance EWA S4P 11.2.5.2.1 — apenas atribuição manual)
 }
+
+# Objetos de acesso a tabelas sujeitos à proibição estrita em funções Z_*_TABLE_VIEW (EWA S4P 11.2.5.2.1)
+OBJETOS_TABELA_RESTRITOS = {
+    "S_TABU_DIS",
+    "S_TABU_NAM",
+}
+
+FUNCOES_BASE_GENERICAS_RESTRITAS = {
+    "Z_BASIS_BASE",
+}
+
+
+def eh_funcao_table_view(role: str) -> bool:
+    """Retorna True se a função seguir o padrão Z_*_TABLE_VIEW."""
+    r_norm = str(role or "").strip().upper()
+    return r_norm.startswith("Z_") and r_norm.endswith("_TABLE_VIEW")
+
+
+def _normalizar_campos_seguranca(campos: Optional[Any]) -> Dict[str, set]:
+    """Normaliza campos (dict ou lista de tuplos/dicts) em mapa CAMPO -> set(valores)."""
+    mapa: Dict[str, set] = {}
+    if not campos:
+        return mapa
+    if isinstance(campos, dict):
+        for k, v in campos.items():
+            k_norm = str(k or "").strip().upper()
+            if not k_norm:
+                continue
+            vals = {x.strip().upper() for x in str(v or "").split(",") if x.strip()}
+            mapa.setdefault(k_norm, set()).update(vals)
+    elif isinstance(campos, (list, tuple)):
+        for item in campos:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                k_norm = str(item[0] or "").strip().upper()
+                v_norm = str(item[1] or "").strip().upper()
+                if k_norm:
+                    vals = {x.strip().upper() for x in v_norm.split(",") if x.strip()}
+                    mapa.setdefault(k_norm, set()).update(vals)
+            elif isinstance(item, dict):
+                k_norm = str(item.get("campo") or "").strip().upper()
+                v_norm = str(item.get("valor") or "").strip().upper()
+                if k_norm:
+                    vals = {x.strip().upper() for x in v_norm.split(",") if x.strip()}
+                    mapa.setdefault(k_norm, set()).update(vals)
+    return mapa
+
+
+def validar_restricao_seguranca_objeto(
+    objeto: str,
+    role: str = "",
+    campos: Optional[Any] = None,
+) -> Optional[str]:
+    """
+    Valida regras obrigatórias de segurança SAP (Compliance EWA S4P 11.2.5.2.1).
+    Retorna mensagem de motivo de bloqueio se houver violação, ou None se permitido.
+    """
+    obj_norm = str(objeto or "").strip().upper()
+    role_norm = str(role or "").strip().upper()
+
+    if obj_norm in OBJETOS_TABELA_RESTRITOS:
+        if role_norm and eh_funcao_table_view(role_norm):
+            return (
+                f"VIOLAÇÃO EWA S4P 11.2.5.2.1: Proibido atribuir {obj_norm} na função {role_norm} "
+                f"(padrão Z_*_TABLE_VIEW). Só pode ser revisto e atribuído manualmente pela equipa de autorizações SAP."
+            )
+        if obj_norm == "S_TABU_DIS" and role_norm in FUNCOES_BASE_GENERICAS_RESTRITAS:
+            mapa = _normalizar_campos_seguranca(campos)
+            dicbercls = mapa.get("DICBERCLS", set())
+            actvt = mapa.get("ACTVT", set())
+            # Bloqueia se DICBERCLS contém '*', se não foi especificado (viraria '*'), ou se ACTVT contém '*' ou '02'
+            if not dicbercls or "*" in dicbercls or "*" in actvt or "02" in actvt:
+                return (
+                    f"VIOLAÇÃO EWA S4P 11.2.5.2.1: Proibido atribuir S_TABU_DIS com DICBERCLS=* ou ACTVT=*/02 "
+                    f"na função base/genérica {role_norm}. Só pode ser revisto e atribuído manualmente pela equipa de autorizações SAP."
+                )
+        return (
+            f"BLOQUEIO DE SEGURANÇA (EWA S4P 11.2.5.2.1): O objeto {obj_norm} controla acesso direto a tabelas "
+            f"e NÃO pode ser atribuído automaticamente por script. Só pode ser atribuído manualmente pela equipa de autorizações SAP."
+        )
+
+    if obj_norm in OBJETOS_PROIBIDOS_ATUALIZACAO:
+        return (
+            f"BLOQUEIO DE SEGURANÇA: O objeto {obj_norm} é proibido de atualização automática por script "
+            f"e só pode ser atribuído manualmente pela equipa de autorizações SAP."
+        )
+
+    return None
 
 
 def parse_selecao_multipla(entrada: str, limite_max: int) -> list:
@@ -174,6 +263,13 @@ def converter_utc_para_local(ts_dec: Any) -> str:
     return str(ts_dec)
 
 
+def calcular_iv_from_hoje_utc() -> Decimal:
+    """Calcula o timestamp UTC (YYYYMMDDHHMMSS) correspondente às 00:00:00 locais de hoje para filtrar no SAP (IV_FROM)."""
+    inicio_dia_local = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    inicio_dia_utc = inicio_dia_local.astimezone(timezone.utc)
+    return Decimal(inicio_dia_utc.strftime("%Y%m%d%H%M%S"))
+
+
 # =====================================================================
 # 1. CONSULTA RFC DO BUFFER DE ERROS SU53
 # =====================================================================
@@ -228,13 +324,14 @@ def consultar_erros_su53_rfc(
 
     if not silencioso:
         print(f"\n{CLR_C}>>> Ligando ao SAP {target_env} via RFC para ler buffer da SU53 do user '{u_norm}'...{CLR_RST}")
+    iv_from_val = calcular_iv_from_hoje_utc() if apenas_dia_atual else Decimal("0")
     conn = Connection(**params)
     try:
         res = conn.call(
             "SUSR_USER_SU53_READ",
             IV_BNAME=u_norm,
             IV_ALL_SERVERS="X",
-            IV_FROM=Decimal("0")
+            IV_FROM=iv_from_val
         )
     finally:
         conn.close()
@@ -727,6 +824,21 @@ def enriquecer_objeto_com_proposta(
 
     # Priorizar sheet Proposta; caso não haja, complementar com Single Roles / PFCG
     todas_funcoes = funcoes_proposta if funcoes_proposta else funcoes_outras
+
+    # Regra obrigatória EWA S4P 11.2.5.2.1: nunca recomendar Z_*_TABLE_VIEW para S_TABU_DIS / S_TABU_NAM
+    nome_obj_enr = str(resultado.get("objeto") or "").strip().upper()
+    funcoes_bloqueadas_seguranca = []
+    if nome_obj_enr in OBJETOS_TABELA_RESTRITOS:
+        filtradas = []
+        for fn in todas_funcoes:
+            r_nome = str(fn.get("role") or "").strip().upper()
+            if eh_funcao_table_view(r_nome):
+                funcoes_bloqueadas_seguranca.append(r_nome)
+            else:
+                filtradas.append(fn)
+        todas_funcoes = filtradas
+
+    resultado["funcoes_bloqueadas_seguranca"] = funcoes_bloqueadas_seguranca
     resultado["funcoes_proposta"] = todas_funcoes
     resultado["funcao_proposta"] = todas_funcoes[0] if todas_funcoes else None
     return resultado
@@ -741,7 +853,18 @@ def formatar_relatorio_erro_aplicacao(
 
     linhas = []
 
-    if nome_obj in OBJETOS_PROIBIDOS_ATUALIZACAO:
+    if nome_obj in OBJETOS_TABELA_RESTRITOS:
+        linhas.extend([
+            f"  {CLR_R}[BLOQUEIO DE SEGURANÇA — EWA S4P 11.2.5.2.1]{CLR_RST} O objeto {CLR_Y}{nome_obj}{CLR_RST} {CLR_R}SÓ PODE SER ATRIBUÍDO MANUALMENTE{CLR_RST} pela equipa de autorizações SAP.",
+            "  (Proibido atribuir S_TABU_DIS / S_TABU_NAM em funções Z_*_TABLE_VIEW ou S_TABU_DIS amplo em Z_BASIS_BASE).",
+        ])
+        bloqueadas = objeto.get("funcoes_bloqueadas_seguranca") or []
+        if bloqueadas:
+            linhas.append(
+                f"  {CLR_R}-> Recomendação bloqueada para:{CLR_RST} {', '.join(bloqueadas)} (violação da política Z_*_TABLE_VIEW)."
+            )
+        linhas.append("")
+    elif nome_obj in OBJETOS_PROIBIDOS_ATUALIZACAO:
         linhas.extend([
             f"  {CLR_R}[BLOQUEIO DE SEGURANÇA]{CLR_RST} O objeto {CLR_Y}{nome_obj}{CLR_RST} está classificado como {CLR_R}PROIBIDO DE ATUALIZAR POR SCRIPT{CLR_RST}.",
             "  (Este objeto gere estratégias/aprovações críticas e só pode ser revisto manualmente na PFCG/SAP GUI).",
@@ -1077,9 +1200,19 @@ def executar_atualizacao_objeto_rfc(
     EXCLUSIVAMENTE via RFC nativo (PRGN_AUTO_GENERATE_PROFILE_NEW + PRGN_GEN_PROFILES_FOR_ROLES),
     eliminando qualquer dependência de SAP GUI ou scripts de tela.
     """
+    nome_objeto = str(plano["objeto"]).strip().upper()
+    for role_chk in plano.get("roles", []):
+        motivo_bloqueio = validar_restricao_seguranca_objeto(
+            nome_objeto,
+            role=role_chk,
+            campos=plano.get("campos"),
+        )
+        if motivo_bloqueio:
+            print(f"\n  {CLR_R}[OPERAÇÃO BLOQUEADA]{CLR_RST} {motivo_bloqueio}")
+            return False
+
     load_project_env(find_project_root())
     conn = Connection(**build_connection_params_for(env))
-    nome_objeto = str(plano["objeto"]).strip().upper()
     ts_agora = datetime.now().strftime("%Y%m%d")
     hora_agora = datetime.now().strftime("%H%M%S")
 
@@ -1142,28 +1275,19 @@ def executar_atualizacao_objeto_rfc(
                             "MODTIME": hora_agora
                         })
 
+            # IMPORTANTE: usar sempre REBUILD_AUTH_DATA="" no modo normal para PRESERVAR
+            # todos os outros objetos manuais já gravados anteriormente na mesma role!
             try:
                 conn.call(
                     "PRGN_AUTO_GENERATE_PROFILE_NEW",
                     ACTIVITY_GROUP=role,
                     GENERATE_PROFILE="X",
                     NO_DIALOG="X",
-                    REBUILD_AUTH_DATA="X",
+                    REBUILD_AUTH_DATA="",
                     MANUAL_AUTHS=manual_auths
                 )
             except Exception:
-                # Se falhar com REBUILD_AUTH_DATA='X', tenta fallback sem rebuild
-                try:
-                    conn.call(
-                        "PRGN_AUTO_GENERATE_PROFILE_NEW",
-                        ACTIVITY_GROUP=role,
-                        GENERATE_PROFILE="X",
-                        NO_DIALOG="X",
-                        REBUILD_AUTH_DATA="",
-                        MANUAL_AUTHS=manual_auths
-                    )
-                except Exception:
-                    pass
+                pass
 
             # Gerar perfil e ajustar utilizadores (User Comparison / Ajustar Utilizadores)
             erros_gen = []
@@ -1173,14 +1297,67 @@ def executar_atualizacao_objeto_rfc(
             except Exception as e_gen:
                 print(f"     {CLR_Y}[AVISO geração]: {e_gen}{CLR_RST}")
 
-            # Validar semáforo e, se permanecer amarelo/com erro de campo em falta,
-            # eliminar o objeto (OBJCTS_EXCL), gerar e voltar a adicionar com todos os campos obrigatórios.
+            # Validar semáforo e, se permanecer amarelo/com erro de campo em falta (ex: instância antiga corrompida),
+            # recriar o objeto preservando os demais objetos manuais existentes na role.
             try:
                 st = conn.call("PRGN_CHECK_PROFILE_STATUS_RFC", ACTIVITY_GROUP=role, TRANSACTIONS_CHANGED="")
                 led = str(st.get("LED_COLOR") or "").strip().upper()
                 msg = str(st.get("MESSAGE_TEXT") or "").strip()
                 if led != "GREEN" or erros_gen:
-                    print(f"     {CLR_C}-> A recriar objeto {nome_objeto} (eliminar -> gerar -> voltar a adicionar com campos obrigatórios)...{CLR_RST}")
+                    print(f"     {CLR_C}-> A recriar objeto {nome_objeto} preservando os restantes objetos manuais da role...{CLR_RST}")
+                    # 1. Guardar todos os outros objetos manuais/modificados ativos da role antes de reconstruir
+                    outros_manuais = []
+                    try:
+                        res_outros = conn.call(
+                            "RFC_READ_TABLE",
+                            QUERY_TABLE="AGR_1251",
+                            DELIMITER="|",
+                            FIELDS=[
+                                {"FIELDNAME": "OBJECT"},
+                                {"FIELDNAME": "AUTH"},
+                                {"FIELDNAME": "FIELD"},
+                                {"FIELDNAME": "LOW"},
+                                {"FIELDNAME": "HIGH"},
+                                {"FIELDNAME": "MODIFIED"},
+                                {"FIELDNAME": "DELETED"},
+                            ],
+                            OPTIONS=[{"TEXT": f"AGR_NAME = '{role}'"}]
+                        )
+                        auth_lfdnr_map: Dict[Tuple[str, str], str] = {}
+                        obj_counter: Dict[str, int] = {}
+                        for row_o in res_outros.get("DATA", []):
+                            pts_o = row_o["WA"].split("|")
+                            if len(pts_o) < 7:
+                                continue
+                            o_obj = pts_o[0].strip().upper()
+                            o_auth = pts_o[1].strip().upper()
+                            o_fld = pts_o[2].strip().upper()
+                            o_low = pts_o[3].strip().upper()
+                            o_high = pts_o[4].strip().upper()
+                            o_mod = pts_o[5].strip().upper()
+                            o_del = pts_o[6].strip().upper()
+                            if o_del == "X" or o_obj == nome_objeto or o_obj == "S_TCODE":
+                                continue
+                            if o_mod in ("U", "M") and o_fld and o_low:
+                                chave_a = (o_obj, o_auth)
+                                if chave_a not in auth_lfdnr_map:
+                                    idx_a = obj_counter.get(o_obj, 0)
+                                    obj_counter[o_obj] = idx_a + 1
+                                    auth_lfdnr_map[chave_a] = f"{idx_a:03d}"
+                                outros_manuais.append({
+                                    "OBJECT": o_obj,
+                                    "FIELD": o_fld,
+                                    "LOW": o_low,
+                                    "HIGH": o_high,
+                                    "LFDNR": auth_lfdnr_map[chave_a],
+                                    "MODIFIER": "CSILVA",
+                                    "MODDATE": ts_agora,
+                                    "MODTIME": hora_agora,
+                                })
+                    except Exception:
+                        outros_manuais = []
+
+                    # 2. Eliminar o objeto problemático e gerar
                     try:
                         conn.call(
                             "PRGN_AUTO_GENERATE_PROFILE_NEW",
@@ -1196,6 +1373,8 @@ def executar_atualizacao_objeto_rfc(
                         conn.call("PRGN_GEN_PROFILES_FOR_ROLES", IV_USERCOMPARE="X", IT_ROLES=[{"AGR_NAME": role}])
                     except Exception:
                         pass
+
+                    # 3. Voltar a adicionar o objeto completo + todos os outros objetos manuais preservados
                     try:
                         conn.call(
                             "PRGN_AUTO_GENERATE_PROFILE_NEW",
@@ -1203,7 +1382,7 @@ def executar_atualizacao_objeto_rfc(
                             GENERATE_PROFILE="X",
                             NO_DIALOG="X",
                             REBUILD_AUTH_DATA="",
-                            MANUAL_AUTHS=manual_auths
+                            MANUAL_AUTHS=outros_manuais + manual_auths
                         )
                     except Exception:
                         pass
@@ -1242,6 +1421,147 @@ def executar_atualizacao_objeto_rfc(
         conn.close()
 
 
+def pesquisar_funcoes_objeto_su24(
+    objeto: str,
+    caminho_excel: str,
+    usuario: str = "",
+    target_env: str = "PRD",
+) -> Dict[str, Any]:
+    """
+    Consulta a SU24 (USOBX_C / USOBX) e TOBJ/TOBCT no SAP para identificar
+    a família/classe do objeto e sugerir Single Roles do catálogo 'Proposta'
+    cujas transações solicitam esse objeto, priorizando roles ativas do utilizador.
+    """
+    obj_norm = str(objeto or "").strip().upper()
+    resultado: Dict[str, Any] = {
+        "classe": "",
+        "classe_texto": "",
+        "total_tcodes_su24": 0,
+        "candidatas": [],
+    }
+    if not obj_norm:
+        return resultado
+
+    env_norm = "QAD" if str(target_env).upper() in ("QAD", "QAS") else "PRD"
+    conn = None
+    try:
+        load_project_env(find_project_root())
+        conn = Connection(**build_connection_params_for(env_norm))
+
+        # 1. Classe/família do objeto (TOBJ + TOBCT)
+        oclss = ""
+        res_tobj = conn.call(
+            "RFC_READ_TABLE",
+            QUERY_TABLE="TOBJ",
+            DELIMITER="|",
+            FIELDS=[{"FIELDNAME": "OCLSS"}],
+            OPTIONS=[{"TEXT": f"OBJCT = '{obj_norm}'"}],
+            ROWCOUNT=1,
+        )
+        for r in res_tobj.get("DATA", []):
+            oclss = r["WA"].split("|")[0].strip().upper()
+            break
+        resultado["classe"] = oclss
+
+        if oclss:
+            res_tobct = conn.call(
+                "RFC_READ_TABLE",
+                QUERY_TABLE="TOBCT",
+                DELIMITER="|",
+                FIELDS=[{"FIELDNAME": "LANGU"}, {"FIELDNAME": "CTEXT"}],
+                OPTIONS=[{"TEXT": f"OCLSS = '{oclss}' AND ( LANGU = 'P' OR LANGU = 'E' )"}],
+                ROWCOUNT=2,
+            )
+            textos_cl = {}
+            for r in res_tobct.get("DATA", []):
+                pts = r["WA"].split("|")
+                if len(pts) >= 2 and pts[1].strip():
+                    textos_cl[pts[0].strip().upper()] = pts[1].strip()
+            resultado["classe_texto"] = textos_cl.get("P") or textos_cl.get("E") or ""
+
+        # 2. Transações associadas ao objeto na SU24 (USOBX_C e USOBX)
+        tcodes_su24 = set()
+        for tbl in ("USOBX_C", "USOBX"):
+            try:
+                res_u = conn.call(
+                    "RFC_READ_TABLE",
+                    QUERY_TABLE=tbl,
+                    DELIMITER="|",
+                    FIELDS=[{"FIELDNAME": "NAME"}],
+                    OPTIONS=[{"TEXT": f"OBJECT = '{obj_norm}' AND TYPE = 'TR'"}],
+                    ROWCOUNT=500,
+                )
+                for r in res_u.get("DATA", []):
+                    tc = r["WA"].split("|")[0].strip().upper()
+                    if tc:
+                        tcodes_su24.add(tc)
+            except Exception:
+                continue
+
+        resultado["total_tcodes_su24"] = len(tcodes_su24)
+        conn.close()
+        conn = None
+
+        # 3. Roles ativas do utilizador (para priorização)
+        roles_user = set()
+        if usuario:
+            try:
+                roles_user = obter_autorizacoes_ativas_usuario_rfc(usuario, target_env=env_norm)
+            except Exception:
+                roles_user = set()
+
+        # 4. Cruzar com o catálogo da folha 'Proposta'
+        cat = carregar_catalogo_completo_excel(caminho_excel)
+        proposta_roles = cat.get("proposta_roles", {})
+
+        candidatas = []
+        roles_vistas = set()
+        for role, data in proposta_roles.items():
+            # Regra obrigatória EWA S4P 11.2.5.2.1: nunca sugerir Z_*_TABLE_VIEW para S_TABU_DIS / S_TABU_NAM
+            if obj_norm in OBJETOS_TABELA_RESTRITOS and eh_funcao_table_view(role):
+                continue
+            tcodes_role = set(data.get("tcodes", {}).keys())
+            inter = sorted(tcodes_role.intersection(tcodes_su24))
+            if inter:
+                roles_vistas.add(role)
+                candidatas.append({
+                    "role": role,
+                    "descricao": data.get("desc", ""),
+                    "ativa_user": role in roles_user,
+                    "tcodes": inter,
+                    "motivo": f"SU24: {', '.join(inter[:4])}{'...' if len(inter) > 4 else ''}",
+                })
+
+        # Ordenar: primeiro roles já ativas no utilizador, depois maior nº de transações coincidentes
+        candidatas.sort(key=lambda x: (not x["ativa_user"], -len(x["tcodes"]), x["role"]))
+
+        # Para classes transversais (AAAA / AAAB / BC_*), sugerir também Z_BASIS_BASE se ainda não listada
+        # (EXCETO para S_TABU_DIS / S_TABU_NAM por proibição EWA S4P 11.2.5.2.1)
+        if (
+            obj_norm not in OBJETOS_TABELA_RESTRITOS
+            and (oclss in ("AAAA", "AAAB") or oclss.startswith("BC"))
+            and "Z_BASIS_BASE" in proposta_roles
+            and "Z_BASIS_BASE" not in roles_vistas
+        ):
+            candidatas.insert(0, {
+                "role": "Z_BASIS_BASE",
+                "descricao": proposta_roles["Z_BASIS_BASE"].get("desc", "Basis Activities"),
+                "ativa_user": "Z_BASIS_BASE" in roles_user,
+                "tcodes": [],
+                "motivo": f"Objeto transversal (Classe {oclss})",
+            })
+
+        resultado["candidatas"] = candidatas
+        return resultado
+    except Exception:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return resultado
+
+
 def diagnosticar_objeto_autorizacao(
     usuario: str,
     obj_info: Dict[str, Any],
@@ -1253,29 +1573,57 @@ def diagnosticar_objeto_autorizacao(
     nome_objeto = str(obj_info.get("objeto") or "").strip().upper()
     if nome_objeto in OBJETOS_PROIBIDOS_ATUALIZACAO:
         print("\n" + "=" * 95)
-        print(f"  {CLR_R}[OPERAÇÃO BLOQUEADA]{CLR_W} Objeto {CLR_Y}{nome_objeto}{CLR_W} é proibido de atualizar por script.{CLR_RST}")
+        print(f"  {CLR_R}[OPERAÇÃO BLOQUEADA]{CLR_W} Objeto {CLR_Y}{nome_objeto}{CLR_W} só pode ser atribuído MANUALMENTE.{CLR_RST}")
         print("=" * 95)
-        print(f"  O objeto {CLR_Y}{nome_objeto}{CLR_RST} controla regras de estratégia de liberação / governança crítica.")
-        print(f"  Por motivo de conformidade e segurança, {CLR_R}não é permitida a alteração automática{CLR_RST}.")
+        if nome_objeto in OBJETOS_TABELA_RESTRITOS:
+            print(f"  {CLR_R}Regra de Segurança (Compliance EWA S4P 11.2.5.2.1):{CLR_RST}")
+            print(f"  - É proibido atribuir {CLR_Y}S_TABU_DIS{CLR_RST} ou {CLR_Y}S_TABU_NAM{CLR_RST} em funções {CLR_Y}Z_*_TABLE_VIEW{CLR_RST}.")
+            print(f"  - É proibido atribuir {CLR_Y}S_TABU_DIS{CLR_RST} com DICBERCLS=* ou ACTVT=*/02 em funções base (ex.: Z_BASIS_BASE).")
+            print(f"  - Este objeto exige {CLR_R}revisão e atribuição estritamente manual{CLR_RST} pela equipa de autorizações SAP.")
+        else:
+            print(f"  O objeto {CLR_Y}{nome_objeto}{CLR_RST} controla regras de estratégia de liberação / governança crítica.")
+            print(f"  Por motivo de conformidade e segurança, {CLR_R}só pode ser atribuído manualmente{CLR_RST} pela equipa de autorizações SAP.")
         print("=" * 95)
         return False
 
     obj_enriquecido = enriquecer_objeto_com_proposta(obj_info, caminho_excel, usuario)
     plano = preparar_atualizacao_objeto(obj_enriquecido)
     if not plano:
-        # Se não há roles mapeadas automaticamente para a aplicação, solicita ao utilizador indicar a Single Role
+        # Se não há roles mapeadas automaticamente para a aplicação, consulta SU24 e pede ao utilizador para escolher
         nome_obj = str(obj_info.get("objeto") or "").strip().upper()
         campos_relevantes = obj_info.get("campos_relevantes", [])
         app_origem = obj_info.get("aplicacao") or "Desconhecida"
         if nome_obj and campos_relevantes:
             print(f"\n{CLR_Y}[AVISO] O objeto {nome_obj} ocorreu em '{app_origem}' e a sua função não foi encontrada na Proposta.{CLR_RST}")
-            resp_ind = input(f"Deseja indicar manualmente a Single Role para o objeto {nome_obj}? [S/N] [S]: ").strip().upper()
-            if resp_ind in ("", "S", "SIM", "Y", "YES", "1"):
-                role_manual = input(f"Informe a Single Role onde deseja aplicar {nome_obj} (ex: Z_BASIS_BASE) [0 para cancelar]: ").strip().upper()
-                if role_manual and role_manual != "0":
-                    obj_manual_info = dict(obj_enriquecido)
-                    obj_manual_info["funcoes_proposta"] = [{"role": role_manual, "descricao": "Manual", "fonte": "Manual"}]
-                    plano = preparar_atualizacao_objeto(obj_manual_info)
+            print(f"{CLR_C}>>> A consultar SU24 (USOBX/USOBX_C) para identificar família e funções candidatas de {nome_obj}...{CLR_RST}")
+            su24_info = pesquisar_funcoes_objeto_su24(nome_obj, caminho_excel, usuario=usuario, target_env=target_env)
+            candidatas_su24 = su24_info.get("candidatas", [])[:8]
+
+            if su24_info.get("classe"):
+                cl_txt = f" - {su24_info['classe_texto']}" if su24_info.get("classe_texto") else ""
+                print(f"  Família/Classe SAP: {CLR_W}{su24_info['classe']}{cl_txt}{CLR_RST} | Transações SU24: {su24_info.get('total_tcodes_su24', 0)}")
+
+            if candidatas_su24:
+                print(f"{CLR_G}  Funções candidatas encontradas via SU24 na folha 'Proposta':{CLR_RST}")
+                for idx_c, cand in enumerate(candidatas_su24, 1):
+                    tag_ativa = f"{CLR_G}[ATIVA no user]{CLR_RST} " if cand.get("ativa_user") else ""
+                    print(f"    [{CLR_Y}{idx_c}{CLR_RST}] {CLR_Y}{cand['role']:<30}{CLR_RST} {tag_ativa}({cand['motivo']})")
+                prompt_role = f"Escolha [1-{len(candidatas_su24)}], informe o nome da Single Role (Z_...) ou [0/N] para cancelar: "
+            else:
+                prompt_role = f"Informe a Single Role onde deseja aplicar {nome_obj} (ex: Z_BASIS_BASE) [0/N para cancelar]: "
+
+            resp_role = input(prompt_role).strip().upper()
+            role_manual = ""
+            if resp_role and resp_role not in ("0", "N", "NAO", "NÃO", "NO"):
+                if resp_role.isdigit() and 1 <= int(resp_role) <= len(candidatas_su24):
+                    role_manual = candidatas_su24[int(resp_role) - 1]["role"]
+                else:
+                    role_manual = resp_role
+
+            if role_manual:
+                obj_manual_info = dict(obj_enriquecido)
+                obj_manual_info["funcoes_proposta"] = [{"role": role_manual, "descricao": "SU24/Manual", "fonte": "SU24/Manual"}]
+                plano = preparar_atualizacao_objeto(obj_manual_info)
 
     if not plano:
         print(f"\n{CLR_R}[ERRO] Faltam funções da Proposta ou campos/valores SU53; nenhuma alteração foi feita.{CLR_RST}")
@@ -1404,10 +1752,23 @@ def listar_utilizadores_departamento(caminho_excel: str, departamento: str) -> L
 def listar_departamentos_controlo(caminho_excel: str) -> List[Dict[str, Any]]:
     """Mantém a ordem da CONTROLO e conta utilizadores correspondentes na Proposta Ativa."""
     df_controlo = pd.read_excel(caminho_excel, sheet_name="CONTROLO")
+    df_ativa = pd.read_excel(caminho_excel, sheet_name="Proposta Ativa")
     col_dep = _coluna_por_chave(df_controlo, "DEPARTAMENTO")
     col_status = _coluna_por_chave(df_controlo, "STATUS")
     if col_dep is None:
         raise ValueError("A sheet 'CONTROLO' não contém a coluna DEPARTAMENTO.")
+
+    col_user_ativa = _coluna_por_chave(df_ativa, "USUARIO", "USER", "USER SAP")
+    col_dep_ativa = _coluna_por_chave(df_ativa, "DEPARTAMENTO")
+    if col_user_ativa is None or col_dep_ativa is None:
+        raise ValueError("A sheet 'Proposta Ativa' não contém as colunas Utilizador e Departamento.")
+
+    utilizadores_por_departamento: Dict[str, set] = {}
+    for _, row in df_ativa.iterrows():
+        departamento = normalizar_texto(row.get(col_dep_ativa))
+        usuario = normalizar_texto(row.get(col_user_ativa))
+        if departamento and usuario:
+            utilizadores_por_departamento.setdefault(departamento, set()).add(usuario)
 
     departamentos = []
     vistos = set()
@@ -1420,7 +1781,7 @@ def listar_departamentos_controlo(caminho_excel: str) -> List[Dict[str, Any]]:
         departamentos.append({
             "departamento": departamento,
             "status": str(row.get(col_status) or "").strip() if col_status is not None else "",
-            "utilizadores": len(listar_utilizadores_departamento(caminho_excel, departamento)),
+            "utilizadores": len(utilizadores_por_departamento.get(chave, set())),
         })
     return departamentos
 
@@ -2759,18 +3120,21 @@ def executar_atribuicao_transacao(
     env_secondary = "PRD" if env_primary == "QAD" else "QAD"
 
     print(f"\n{CLR_C}>>> A APLICAR ATUALIZAÇÕES:{CLR_RST}")
-    # 1. Excel
-    res_excel = aplicar_alteracoes_excel(
-        caminho_excel=caminho_excel,
-        dados_user=dados_user,
-        tcode=tcode_escolhido,
-        single_role=single_role_escolhida,
-        nome_sheet_dep=nome_sheet_dep
-    )
-    if not res_excel.get("ok"):
-        print(f"    1. EXCEL: {CLR_R}ERRO - {res_excel.get('erro')}{CLR_RST}")
-        return "SKIP"
-    print(f"    1. EXCEL: {nome_sheet_dep} ('X'), Proposta Ativa, PFCG_COMPOSTA, PFCG_CREATE {CLR_G}✔{CLR_RST}")
+    # 1. Excel: o ficheiro mestre representa PRD; QAS não deve alterá-lo.
+    if env_primary == "PRD":
+        res_excel = aplicar_alteracoes_excel(
+            caminho_excel=caminho_excel,
+            dados_user=dados_user,
+            tcode=tcode_escolhido,
+            single_role=single_role_escolhida,
+            nome_sheet_dep=nome_sheet_dep
+        )
+        if not res_excel.get("ok"):
+            print(f"    1. EXCEL: {CLR_R}ERRO - {res_excel.get('erro')}{CLR_RST}")
+            return "SKIP"
+        print(f"    1. EXCEL: {nome_sheet_dep} ('X'), Proposta Ativa, PFCG_COMPOSTA, PFCG_CREATE {CLR_G}✔{CLR_RST}")
+    else:
+        print(f"    1. EXCEL: ignorado para o ambiente QAS {CLR_Y}⏭{CLR_RST}")
 
     # 2. SAP Principal
     res_prim = sincronizar_sap_rfc(env_primary, comp_role, single_role_escolhida, usuario=usuario, tcode=tcode_escolhido)
@@ -2992,36 +3356,16 @@ def main():
                 print("-" * 95)
                 resp_m = input("Deseja introduzir manualmente outra Transação ou Objeto? [S/N] [N]: ").strip().upper()
                 if resp_m in ("S", "SIM", "Y", "YES", "1"):
-                    tipo_manual = input("Deseja introduzir uma [T]ransação ou um [O]bjeto? [T/O]: ").strip().upper()
-                    if tipo_manual.startswith("O"):
-                        obj_manual = input("Introduza o nome do Objeto de Autorização (ex: S_USER_UID): ").strip().upper()
-                        if obj_manual:
-                            diagnosticar_objeto_autorizacao(
-                                usuario=usuario,
-                                obj_info={
-                                    "objeto": obj_manual,
-                                    "descricao": obter_descricao_objeto_sap(obj_manual),
-                                    "rc_mais_recente": 12,
-                                    "data_hora_recente": "Consulta Manual",
-                                    "programa": "MANUAL",
-                                    "linha": 0,
-                                    "campos_relevantes": []
-                                },
-                                caminho_excel=caminho_excel,
-                                target_env=target_env,
-                            )
-                    else:
-                        tc_manual = input("Introduza o código da Transação SAP (ex: PFCGMASSTRANSPORT): ").strip().upper()
-                        if tc_manual:
-                            executar_atribuicao_transacao(caminho_excel=caminho_excel, usuario=usuario, tcode_escolhido=tc_manual, target_env=target_env)
+                    _executar_entrada_manual_su53(usuario=usuario, caminho_excel=caminho_excel, target_env=target_env)
                     continue
                 break
 
             # Apresentar painel de análise apenas com as falhas pendentes reais
             opcoes = exibir_analise_sintese(transacoes, objetos, caminho_excel=caminho_excel, usuario=usuario)
+            tratou_tudo = False
 
-            # SE EXISTIR EXATAMENTE 1 TRANSAÇÃO BLOQUEADA:
-            if len(transacoes) == 1:
+            # SE EXISTIR EXATAMENTE 1 FALHA TOTAL (1 TRANSAÇÃO BLOQUEADA E NENHUM OBJETO):
+            if len(transacoes) == 1 and not objetos:
                 t_item = transacoes[0]
                 tc = t_item["tcode_falha"]
                 opc_item = next((op for op in opcoes if op["tipo"] == "TRANSACAO" and op["valor"] == tc), {})
@@ -3053,42 +3397,14 @@ def main():
                         roles_previamente_encontradas=opc_item.get("roles_encontradas"),
                         target_env=target_env
                     )
+                    tratou_tudo = True
                 elif escolha in ("N", "NAO", "NO"):
-                    if objetos:
-                        resp_obj = input(f"\nDeseja atualizar um dos outros {len(objetos)} objetos de autorização com falha? [S/N] [S]: ").strip().upper()
-                        if resp_obj in ("", "S", "SIM", "Y", "YES", "1"):
-                            diagnosticar_objeto_autorizacao(
-                                usuario=usuario,
-                                obj_info=objetos[0],
-                                caminho_excel=caminho_excel,
-                                target_env=target_env,
-                            )
+                    tratou_tudo = True
                 elif escolha == "0":
                     print("Operação cancelada para este utilizador.")
                     break
                 elif escolha in ("O", "OUTRA", "M", "MANUAL"):
-                    tipo_manual = input("Deseja introduzir uma [T]ransação ou um [O]bjeto? [T/O]: ").strip().upper()
-                    if tipo_manual.startswith("O"):
-                        obj_manual = input("Introduza o nome do Objeto de Autorização (ex: S_USER_UID): ").strip().upper()
-                        if obj_manual:
-                            diagnosticar_objeto_autorizacao(
-                                usuario=usuario,
-                                obj_info={
-                                    "objeto": obj_manual,
-                                    "descricao": obter_descricao_objeto_sap(obj_manual),
-                                    "rc_mais_recente": 12,
-                                    "data_hora_recente": "Consulta Manual",
-                                    "programa": "MANUAL",
-                                    "linha": 0,
-                                    "campos_relevantes": []
-                                },
-                                caminho_excel=caminho_excel,
-                                target_env=target_env,
-                            )
-                    else:
-                        tc_manual = input("Introduza o código da Transação SAP (ex: PFCGMASSTRANSPORT): ").strip().upper()
-                        if tc_manual:
-                            executar_atribuicao_transacao(caminho_excel=caminho_excel, usuario=usuario, tcode_escolhido=tc_manual, target_env=target_env)
+                    _executar_entrada_manual_su53(usuario=usuario, caminho_excel=caminho_excel, target_env=target_env)
                 else:
                     indices_sel = parse_selecao_multipla(escolha, len(opcoes))
                     if indices_sel:
@@ -3108,8 +3424,8 @@ def main():
                     else:
                         print("[AVISO] Opção não reconhecida.")
 
-            # SE EXISTIREM MÚLTIPLAS TRANSAÇÕES BLOQUEADAS:
-            elif len(transacoes) > 1:
+            # SE EXISTIREM MÚLTIPLAS FALHAS (TRANSAÇÕES + OBJETOS, OU MÚLTIPLAS TRANSAÇÕES):
+            elif len(transacoes) >= 1:
                 print("\n" + "=" * 95)
                 print(f"  {CLR_W}AÇÃO PROPOSTA PARA RESOLUÇÃO DAS FALHAS SU53 - UTILIZADOR {CLR_Y}{usuario}{CLR_RST}")
                 print("=" * 95)
@@ -3121,16 +3437,20 @@ def main():
                     else:
                         aplicacao = opc_item["detalhes"].get("aplicacao") or "Não identificada"
                         print(f"  [{CLR_Y}{i}{CLR_RST}] Objeto {CLR_M}{opc_item['valor']:<20}{CLR_RST} (Aplicação: {aplicacao})")
-                print(f"  [{CLR_Y}T{CLR_RST}] Adicionar TODAS as {len(transacoes)} transações acima ao perfil de {CLR_Y}{usuario}{CLR_RST}")
                 if objetos:
-                    print(f"  [{CLR_Y}B{CLR_RST}] Atualizar TODOS os {len(objetos)} objetos de autorização")
+                    print(f"  [{CLR_Y}T{CLR_RST}] Resolver TODAS as {len(opcoes)} falhas acima ({len(transacoes)} transação(ões) + {len(objetos)} objeto(s))")
+                    print(f"  [{CLR_Y}B{CLR_RST}] Atualizar apenas os {len(objetos)} objeto(s) de autorização")
+                else:
+                    print(f"  [{CLR_Y}T{CLR_RST}] Adicionar TODAS as {len(transacoes)} transações acima ao perfil de {CLR_Y}{usuario}{CLR_RST}")
                 print(f"  [{CLR_Y}O{CLR_RST}] Introduzir manualmente outra Transação ou Objeto")
                 print(f"  [{CLR_Y}0{CLR_RST}] Voltar / Sair")
                 print("-" * 95)
 
-                escolha = input(f"Selecione a opção pretendida [1-{len(opcoes)}, T, B, O, 0] [Padrão: 1]: ").strip().upper() or "1"
+                opcs_prompt = f"1-{len(opcoes)}, T, B, O, 0" if objetos else f"1-{len(opcoes)}, T, O, 0"
+                escolha = input(f"Selecione a opção pretendida [{opcs_prompt}] [Padrão: T]: ").strip().upper() or "T"
 
                 if escolha == "T":
+                    interrompido = False
                     for opc_item in (opcao for opcao in opcoes if opcao["tipo"] == "TRANSACAO"):
                         res_tc = executar_atribuicao_transacao(
                             caminho_excel=caminho_excel,
@@ -3142,7 +3462,18 @@ def main():
                         )
                         if res_tc == "EXIT":
                             print("Processamento sequencial interrompido pelo utilizador.")
+                            interrompido = True
                             break
+                    if not interrompido:
+                        objetos_opcoes = [opcao["detalhes"] for opcao in opcoes if opcao["tipo"] == "OBJETO"]
+                        if objetos_opcoes:
+                            executar_todos_objetos_autorizacao(
+                                usuario=usuario,
+                                objetos=objetos_opcoes,
+                                caminho_excel=caminho_excel,
+                                target_env=target_env,
+                            )
+                        tratou_tudo = True
 
                 elif escolha in ("0", "SAIR", "EXIT"):
                     print("Saindo do utilizador atual.")
@@ -3159,28 +3490,7 @@ def main():
                         )
 
                 elif escolha in ("O", "OUTRA", "M", "MANUAL"):
-                    tipo_manual = input("Deseja introduzir uma [T]ransação ou um [O]bjeto? [T/O]: ").strip().upper()
-                    if tipo_manual.startswith("O"):
-                        obj_manual = input("Introduza o nome do Objeto de Autorização (ex: S_USER_UID): ").strip().upper()
-                        if obj_manual:
-                            diagnosticar_objeto_autorizacao(
-                                usuario=usuario,
-                                obj_info={
-                                    "objeto": obj_manual,
-                                    "descricao": obter_descricao_objeto_sap(obj_manual),
-                                    "rc_mais_recente": 12,
-                                    "data_hora_recente": "Consulta Manual",
-                                    "programa": "MANUAL",
-                                    "linha": 0,
-                                    "campos_relevantes": []
-                                },
-                                caminho_excel=caminho_excel,
-                                target_env=target_env,
-                            )
-                    else:
-                        tc_manual = input("Introduza o código da Transação SAP (ex: PFCGMASSTRANSPORT): ").strip().upper()
-                        if tc_manual:
-                            executar_atribuicao_transacao(caminho_excel=caminho_excel, usuario=usuario, tcode_escolhido=tc_manual, target_env=target_env)
+                    _executar_entrada_manual_su53(usuario=usuario, caminho_excel=caminho_excel, target_env=target_env)
 
                 else:
                     indices_sel = parse_selecao_multipla(escolha, len(opcoes))
@@ -3217,7 +3527,8 @@ def main():
                     print("=" * 95)
                     for i, o in enumerate(objetos, 1):
                         desc = f" ({o['descricao']})" if o["descricao"] else ""
-                        print(f"  [{CLR_Y}{i}{CLR_RST}] Objeto: {CLR_M}{o['objeto']:<20}{CLR_RST}{desc}")
+                        gov_tag = f" {CLR_R}[BLOQUEADO GOVERNANÇA — manual]{CLR_RST}" if validar_restricao_seguranca_objeto(o["objeto"]) else ""
+                        print(f"  [{CLR_Y}{i}{CLR_RST}] Objeto: {CLR_M}{o['objeto']:<20}{CLR_RST}{desc}{gov_tag}")
                     if len(objetos) > 1:
                         print(f"  [{CLR_Y}T{CLR_RST}] Atualizar TODOS os {len(objetos)} objetos acima")
                     print("  [O] Introduzir manualmente outra Transação ou Objeto")
@@ -3228,6 +3539,8 @@ def main():
                     escolha = input(f"Selecione o objeto a atualizar [{opcoes_menu}] [Padrão: 1]: ").strip().upper()
                     if escolha in ("", "1"):
                         diagnosticar_objeto_autorizacao(usuario=usuario, obj_info=objetos[0], caminho_excel=caminho_excel, target_env=target_env)
+                        if len(objetos) == 1:
+                            tratou_tudo = True
                     elif escolha == "T" and len(objetos) > 1:
                         executar_todos_objetos_autorizacao(
                             usuario=usuario,
@@ -3235,47 +3548,57 @@ def main():
                             caminho_excel=caminho_excel,
                             target_env=target_env,
                         )
+                        tratou_tudo = True
                     elif escolha == "0":
                         print("Saindo do utilizador atual.")
                         break
                     elif escolha in ("O", "OUTRA", "M", "MANUAL"):
-                        tipo_manual = input("Deseja introduzir uma [T]ransação ou um [O]bjeto? [T/O]: ").strip().upper()
-                        if tipo_manual.startswith("O"):
-                            obj_manual = input("Introduza o nome do Objeto de Autorização (ex: S_USER_UID): ").strip().upper()
-                            if obj_manual:
-                                diagnosticar_objeto_autorizacao(
-                                    usuario=usuario,
-                                    obj_info={
-                                        "objeto": obj_manual,
-                                        "descricao": obter_descricao_objeto_sap(obj_manual),
-                                        "rc_mais_recente": 12,
-                                        "data_hora_recente": "Consulta Manual",
-                                        "programa": "MANUAL",
-                                        "linha": 0,
-                                        "campos_relevantes": []
-                                    },
-                                    caminho_excel=caminho_excel,
-                                    target_env=target_env,
-                                )
-                        else:
-                            tc_manual = input("Introduza o código da Transação SAP (ex: PFCGMASSTRANSPORT): ").strip().upper()
-                            if tc_manual:
-                                executar_atribuicao_transacao(caminho_excel=caminho_excel, usuario=usuario, tcode_escolhido=tc_manual, target_env=target_env)
+                        _executar_entrada_manual_su53(usuario=usuario, caminho_excel=caminho_excel, target_env=target_env)
                     else:
                         indices_sel = parse_selecao_multipla(escolha, len(objetos))
                         if indices_sel:
                             for idx_o in indices_sel:
                                 diagnosticar_objeto_autorizacao(usuario=usuario, obj_info=objetos[idx_o], caminho_excel=caminho_excel, target_env=target_env)
+                            if len(indices_sel) >= len(objetos):
+                                tratou_tudo = True
                         else:
                             print("[AVISO] Opção inválida.")
                 else:
                     print(f"\n{CLR_G}[INFO] Não foram detetados erros na SU53 do utilizador '{usuario}'.{CLR_RST}")
                     break
 
-            # Pergunta se quer continuar a tratar este mesmo utilizador
+            # Só pergunta se quer continuar quando ainda existem falhas pendentes por tratar
+            if tratou_tudo:
+                break
             resp_cont = input(f"\n{CLR_W}Deseja tratar outra falha do utilizador {CLR_Y}{usuario}{CLR_W}? [{CLR_G}S{CLR_W}/N] [{CLR_G}S{CLR_W}]: {CLR_RST}").strip().upper()
             if resp_cont in ("N", "NAO", "NO", "0"):
                 break
+
+
+def _executar_entrada_manual_su53(usuario: str, caminho_excel: str, target_env: str) -> None:
+    """Fluxo unificado para introdução manual de uma Transação ou Objeto de Autorização."""
+    tipo_manual = input("Deseja introduzir uma [T]ransação ou um [O]bjeto? [T/O]: ").strip().upper()
+    if tipo_manual.startswith("O"):
+        obj_manual = input("Introduza o nome do Objeto de Autorização (ex: S_USER_UID): ").strip().upper()
+        if obj_manual:
+            diagnosticar_objeto_autorizacao(
+                usuario=usuario,
+                obj_info={
+                    "objeto": obj_manual,
+                    "descricao": obter_descricao_objeto_sap(obj_manual),
+                    "rc_mais_recente": 12,
+                    "data_hora_recente": "Consulta Manual",
+                    "programa": "MANUAL",
+                    "linha": 0,
+                    "campos_relevantes": []
+                },
+                caminho_excel=caminho_excel,
+                target_env=target_env,
+            )
+    else:
+        tc_manual = input("Introduza o código da Transação SAP (ex: PFCGMASSTRANSPORT): ").strip().upper()
+        if tc_manual:
+            executar_atribuicao_transacao(caminho_excel=caminho_excel, usuario=usuario, tcode_escolhido=tc_manual, target_env=target_env)
 
 
 

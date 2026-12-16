@@ -37,6 +37,57 @@ def erro(data_hora, servidor, objeto, nome_servico, *, tcode_app="", campos=None
     }
 
 
+def executar_atribuicao_com_ambiente(monkeypatch, mod, target_env):
+    chamadas_excel = []
+    monkeypatch.setattr(
+        mod,
+        "obter_dados_utilizador_proposta_ativa",
+        lambda *_args: {
+            "linha_excel": 2,
+            "usuario": "S1",
+            "nome": "Utilizador",
+            "departamento": "IT",
+            "composite_role": "Z_BR_IT",
+            "funcoes_existentes": [],
+        },
+    )
+    monkeypatch.setattr(mod, "resolver_nome_sheet_departamento", lambda *_args: "IT")
+    monkeypatch.setattr(
+        mod,
+        "aplicar_alteracoes_excel",
+        lambda **kwargs: (chamadas_excel.append(kwargs), {"ok": True})[1],
+    )
+    monkeypatch.setattr(mod, "sincronizar_sap_rfc", lambda *_args, **_kwargs: {"ok": True})
+    monkeypatch.setattr("builtins.input", lambda _prompt: "N")
+
+    resultado = mod.executar_atribuicao_transacao(
+        caminho_excel="perfis.xlsx",
+        usuario="S1",
+        tcode_escolhido="SU53",
+        sugestao_role="Z_IT_SU53",
+        target_env=target_env,
+    )
+    return resultado, chamadas_excel
+
+
+def test_atribuicao_qas_nao_atualiza_excel(monkeypatch):
+    mod = carregar_modulo_su53()
+
+    resultado, chamadas_excel = executar_atribuicao_com_ambiente(monkeypatch, mod, "QAD")
+
+    assert resultado == "OK"
+    assert chamadas_excel == []
+
+
+def test_atribuicao_prd_atualiza_excel(monkeypatch):
+    mod = carregar_modulo_su53()
+
+    resultado, chamadas_excel = executar_atribuicao_com_ambiente(monkeypatch, mod, "PRD")
+
+    assert resultado == "OK"
+    assert len(chamadas_excel) == 1
+
+
 def test_filtra_hoje_na_instancia_da_falha_mais_recente():
     mod = carregar_modulo_su53()
     erros = [
@@ -348,6 +399,24 @@ def test_lista_departamentos_controlo_com_contagem_da_proposta_ativa(tmp_path):
         {"departamento": "Product Distribution", "status": "PROCESSADO", "utilizadores": 2},
         {"departamento": "Legal", "status": "PROCESSADO", "utilizadores": 1},
     ]
+
+
+def test_lista_departamentos_le_cada_folha_apenas_uma_vez(tmp_path, monkeypatch):
+    mod = carregar_modulo_su53()
+    caminho = tmp_path / "perfis.xlsx"
+    criar_excel_departamentos(caminho)
+    read_excel_real = mod.pd.read_excel
+    folhas_lidas = []
+
+    def registar_leitura(*args, **kwargs):
+        folhas_lidas.append(kwargs.get("sheet_name"))
+        return read_excel_real(*args, **kwargs)
+
+    monkeypatch.setattr(mod.pd, "read_excel", registar_leitura)
+
+    mod.listar_departamentos_controlo(str(caminho))
+
+    assert folhas_lidas == ["CONTROLO", "Proposta Ativa"]
 
 
 def test_lista_utilizadores_do_departamento_com_nome_e_sem_duplicados(tmp_path):

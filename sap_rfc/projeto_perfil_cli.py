@@ -42,6 +42,7 @@ def parse_args(args_list: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--env", "--environment", dest="environment", default="PRD", help="Ambiente SAP (PRD / QAD).")
     parser.add_argument("--tcode-atribuir", dest="tcode_atribuir", default="", help="Transação a atribuir na SU53.")
     parser.add_argument("--simular", dest="simular", action="store_true", help="Modo de simulação sem gravação.")
+    parser.add_argument("--apenas-erros", dest="apenas_erros", action="store_true", help="Omitir utilizadores sem erros e chaves duplicadas no JSON SU53.")
     parser.add_argument("--excel", dest="caminho_excel", default=None, help="Caminho do ficheiro Excel.")
     return parser.parse_args(args_list)
 
@@ -73,12 +74,14 @@ def run_cli(args_list: list[str] | None = None) -> int:
         elif args.action == "corrigir":
             result = correcao_sincronizacao_posterior(caminho_excel=args.caminho_excel)
         elif args.action == "su53":
+            dep_su53 = args.departamento if args.departamento else (None if args.username else "TODOS")
             result = diagnostico_su53(
                 username=args.username,
                 target_env=args.environment,
                 tcode_atribuir=args.tcode_atribuir if args.tcode_atribuir else None,
                 caminho_excel=args.caminho_excel,
-                departamento=args.departamento if args.departamento else None,
+                departamento=dep_su53,
+                apenas_erros=args.apenas_erros,
             )
         elif args.action == "atribuir_su53":
             modo_su53 = args.subacao if args.subacao in ("transacoes", "objetos", "ambos") else "ambos"

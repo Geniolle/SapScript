@@ -417,6 +417,7 @@ def diagnostico_su53(
     tcode_atribuir: Optional[str] = None,
     caminho_excel: Optional[str] = None,
     departamento: Optional[str] = None,
+    apenas_erros: bool = False,
 ) -> Dict[str, Any]:
     """Executa a Opção 6: Diagnóstico de buffer SU53 via RFC (por utilizador ou por departamento) e fluxo de atribuição."""
     u_clean = (username or "").strip().upper()
@@ -429,39 +430,103 @@ def diagnostico_su53(
     caminho = caminho_excel or mod_su53.CAMINHO_EXCEL_PADRAO
 
     if dep_clean and not u_clean:
-        mod = get_projeto_perfil_module()
-        caminho_proj = caminho_excel or mod.encontrar_excel_padrao()
+        caminho_proj = caminho
+        if not caminho_proj or not os.path.exists(caminho_proj):
+            mod = get_projeto_perfil_module()
+            caminho_proj = mod.encontrar_excel_padrao()
         if not caminho_proj or not os.path.exists(caminho_proj):
             return {"ok": False, "message": f"Ficheiro Excel do projeto não encontrado: {caminho_proj}"}
 
-        dados = mod.carregar_projeto_perfil(caminho_proj)
-        raw_parts = [p.strip() for p in dep_clean.split(",") if p.strip()]
+        is_todos = dep_clean.upper() in ("TODOS", "ALL", "*")
+        raw_parts = [] if is_todos else [p.strip() for p in dep_clean.split(",") if p.strip()]
         resolved_deps: list[str] = []
         seen_users: set[str] = set()
         users_to_check: list[dict[str, str]] = []
+        norm_fn = getattr(mod_su53, "normalizar_texto", lambda v: str(v or "").strip().upper())
 
-        for part in raw_parts:
-            dep_alvo = part
-            if dep_alvo.isdigit():
-                item_match = next((c for c in dados.controlo if str(c.get("linha")) == dep_alvo), None)
-                if item_match:
-                    dep_alvo = str(item_match.get("departamento") or dep_alvo)
-            analise = mod.analisar_departamento_proposta(dados, dep_alvo)
-            if not analise.get("encontrado"):
-                if len(raw_parts) == 1:
-                    return {
-                        "ok": False,
-                        "modo": "departamento",
-                        "departamento": dep_alvo,
-                        "message": analise.get("mensagem", f"Departamento '{dep_alvo}' não encontrado na folha Proposta Ativa."),
-                    }
-                continue
-            resolved_deps.append(dep_alvo)
-            for u_row in (analise.get("usuarios", []) or []):
-                uid = str(u_row.get("usuario") or "").strip().upper()
-                if uid and uid not in seen_users:
-                    seen_users.add(uid)
-                    users_to_check.append({"usuario": uid, "nome": str(u_row.get("nome") or "").strip()})
+        # Leitura leve (read_only=True) de CONTROLO e Proposta Ativa (evita carregar o livro inteiro e Projeto Perfil.py)
+        leitura_rapida_ok = False
+        try:
+            import openpyxl
+            wb_ro = openpyxl.load_workbook(caminho_proj, read_only=True, data_only=True)
+            controlo_map: dict[str, str] = {}
+            todos_deps_controlo: list[str] = []
+            if "CONTROLO" in wb_ro.sheetnames:
+                ws_c = wb_ro["CONTROLO"]
+                for idx, row in enumerate(ws_c.iter_rows(min_row=2, values_only=True), start=2):
+                    if row and row[0]:
+                        dep_nome = str(row[0]).strip()
+                        controlo_map[str(idx)] = dep_nome
+                        if dep_nome:
+                            todos_deps_controlo.append(dep_nome)
+
+            if is_todos:
+                alvos_norm = list(todos_deps_controlo)
+            else:
+                alvos_norm = []
+                for part in raw_parts:
+                    dep_alvo_part = controlo_map.get(part, part) if part.isdigit() else part
+                    if dep_alvo_part:
+                        alvos_norm.append(dep_alvo_part)
+
+            if "Proposta Ativa" in wb_ro.sheetnames and alvos_norm:
+                ws_pa = wb_ro["Proposta Ativa"]
+                alvos_by_norm = {norm_fn(a): a for a in alvos_norm if norm_fn(a)}
+                encontrados_norm: set[str] = set()
+                for row in ws_pa.iter_rows(min_row=2, values_only=True):
+                    if not row or not row[0]:
+                        continue
+                    uid = str(row[0] or "").strip().upper()
+                    nome_u = str(row[2] or "").strip() if len(row) > 2 else ""
+                    dep4 = str(row[4] or "").strip() if len(row) > 4 else ""
+                    dep6 = str(row[6] or "").strip() if len(row) > 6 else ""
+                    match_key = None
+                    for cand in (dep6, dep4):
+                        cn = norm_fn(cand)
+                        if cn and cn in alvos_by_norm:
+                            match_key = cn
+                            break
+                    if match_key:
+                        encontrados_norm.add(match_key)
+                        if uid and uid not in seen_users:
+                            seen_users.add(uid)
+                            users_to_check.append({"usuario": uid, "nome": nome_u})
+                resolved_deps = [alvos_by_norm[k] for k in alvos_by_norm if k in encontrados_norm]
+                leitura_rapida_ok = True
+            wb_ro.close()
+        except Exception:
+            leitura_rapida_ok = False
+
+        if not leitura_rapida_ok:
+            mod = get_projeto_perfil_module()
+            dados = mod.carregar_projeto_perfil(caminho_proj)
+            fallback_parts = (
+                [str(c.get("departamento") or "").strip() for c in dados.controlo if str(c.get("departamento") or "").strip()]
+                if is_todos
+                else raw_parts
+            )
+            for part in fallback_parts:
+                dep_alvo = part
+                if dep_alvo.isdigit():
+                    item_match = next((c for c in dados.controlo if str(c.get("linha")) == dep_alvo), None)
+                    if item_match:
+                        dep_alvo = str(item_match.get("departamento") or dep_alvo)
+                analise = mod.analisar_departamento_proposta(dados, dep_alvo)
+                if not analise.get("encontrado"):
+                    if len(fallback_parts) == 1:
+                        return {
+                            "ok": False,
+                            "modo": "departamento",
+                            "departamento": dep_alvo,
+                            "message": analise.get("mensagem", f"Departamento '{dep_alvo}' não encontrado na folha Proposta Ativa."),
+                        }
+                    continue
+                resolved_deps.append(dep_alvo)
+                for u_row in (analise.get("usuarios", []) or []):
+                    uid = str(u_row.get("usuario") or "").strip().upper()
+                    if uid and uid not in seen_users:
+                        seen_users.add(uid)
+                        users_to_check.append({"usuario": uid, "nome": str(u_row.get("nome") or "").strip()})
 
         if not resolved_deps:
             return {
@@ -477,70 +542,165 @@ def diagnostico_su53(
         usuarios_resumo: list[dict[str, Any]] = []
         total_erros_all = 0
 
-        for u_item in users_to_check:
+        # Pool limitado de conexões RFC (1 conexão por thread) + IV_FROM no início do dia UTC
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from decimal import Decimal
+        from datetime import datetime as _dt, timezone as _tz
+
+        hoje_local_str = _dt.now().astimezone().strftime("%d.%m.%Y")
+        calc_iv_from = getattr(mod_su53, "calcular_iv_from_hoje_utc", None)
+        if callable(calc_iv_from):
+            iv_from_hoje = calc_iv_from()
+        else:
+            inicio_utc = _dt.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(_tz.utc)
+            iv_from_hoje = Decimal(inicio_utc.strftime("%Y%m%d%H%M%S"))
+
+        rfc_params: Optional[dict[str, Any]] = None
+        pyrfc_conn_cls = None
+        try:
+            from pyrfc import Connection as _PyrfcConn
+            from sap_rfc._rfc_common import build_connection_params_for as _build_params, find_project_root as _find_root, load_project_env as _load_env
+            _load_env(_find_root())
+            rfc_params = _build_params(env_clean)
+            pyrfc_conn_cls = _PyrfcConn
+        except Exception:
+            rfc_params = None
+
+        tls = threading.local()
+        opened_conns: list[Any] = []
+        conns_lock = threading.Lock()
+
+        def _get_thread_conn() -> Any:
+            if rfc_params is None or pyrfc_conn_cls is None:
+                return None
+            conn = getattr(tls, "conn", None)
+            if conn is None:
+                conn = pyrfc_conn_cls(**rfc_params)
+                tls.conn = conn
+                with conns_lock:
+                    opened_conns.append(conn)
+            return conn
+
+        def _consultar_utilizador(u_item: dict[str, str]) -> dict[str, Any]:
             uid = u_item["usuario"]
             try:
-                erros_u = mod_su53.consultar_erros_su53_rfc(uid, target_env=env_clean)
+                conn_t = _get_thread_conn()
+                if conn_t is not None:
+                    res_rfc = conn_t.call(
+                        "SUSR_USER_SU53_READ",
+                        IV_BNAME=uid,
+                        IV_ALL_SERVERS="X",
+                        IV_FROM=iv_from_hoje,
+                    )
+                    entries = res_rfc.get("ET_USR07_EXT", []) or []
+                    erros_u = []
+                    for e in entries:
+                        rc = int(e.get("RC", 0))
+                        if rc <= 0:
+                            continue
+                        ts_dec = e.get("TIMESTAMP", 0)
+                        dt_fmt = mod_su53.converter_utc_para_local(ts_dec)
+                        if not str(dt_fmt).startswith(hoje_local_str):
+                            continue
+                        campos_valores = []
+                        for i in range(1, 10):
+                            f_name = str(e.get(f"FIEL{i}", "") or "").strip()
+                            v_val = str(e.get(f"VAL{i:02d}", "") or "").strip()
+                            if f_name:
+                                campos_valores.append((f_name, v_val))
+                        if e.get("FIEL0"):
+                            campos_valores.append((str(e.get("FIEL0", "") or "").strip(), str(e.get("VAL10", "") or "").strip()))
+                        tcode_f = next((v for f, v in campos_valores if f == "TCD"), "")
+                        if not tcode_f and str(e.get("OBJCT", "") or "").strip() == "S_TCODE":
+                            tcode_f = str(e.get("VAL01", "") or "").strip()
+                        erros_u.append({
+                            "timestamp": ts_dec,
+                            "data_hora": dt_fmt,
+                            "servidor": str(e.get("INSTANCE", "") or "").strip(),
+                            "objeto": str(e.get("OBJCT", "") or "").strip(),
+                            "rc": rc,
+                            "programa": str(e.get("ABAPPROG", "") or "").strip(),
+                            "linha": e.get("ABAPLINE", 0),
+                            "tcode_falha": tcode_f,
+                            "aplicacao": str(e.get("APP_NAME", "") or e.get("TCODE", "") or tcode_f or "").strip(),
+                            "campos": campos_valores,
+                            "descricao": str(e.get("OTEXT", "") or "").strip(),
+                        })
+                else:
+                    erros_u = mod_su53.consultar_erros_su53_rfc(uid, target_env=env_clean, silencioso=True)
+                return {"u_item": u_item, "erros": erros_u, "erro_rfc": None}
             except Exception as exc:
+                return {"u_item": u_item, "erros": [], "erro_rfc": str(exc)}
+
+        max_workers = min(4, max(1, len(users_to_check)))
+        try:
+            if max_workers == 1:
+                resultados_brutos = [_consultar_utilizador(u) for u in users_to_check]
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    resultados_brutos = list(executor.map(_consultar_utilizador, users_to_check))
+        finally:
+            for c_open in opened_conns:
+                try:
+                    c_open.close()
+                except Exception:
+                    pass
+
+        gov_fn = getattr(mod_su53, "validar_restricao_seguranca_objeto", None)
+        for item_res in resultados_brutos:
+            u_item = item_res["u_item"]
+            uid = u_item["usuario"]
+            if item_res["erro_rfc"]:
                 usuarios_resumo.append({
                     "usuario": uid,
                     "nome": u_item["nome"],
                     "total_erros": 0,
                     "total_transacoes": 0,
                     "total_objetos": 0,
-                    "erro_rfc": str(exc),
+                    "erro_rfc": item_res["erro_rfc"],
                 })
                 continue
 
+            erros_u = item_res["erros"]
             total_erros_all += len(erros_u)
             trans_u, objs_u = mod_su53.agrupar_erros_para_analise(erros_u)
 
             for t in trans_u:
                 tc = t.get("tcode_falha")
-                sug_role = None
-                roles_encontradas = []
-                if os.path.exists(caminho):
-                    try:
-                        roles_encontradas = mod_su53.buscar_funcao_individual_para_transacao(
-                            caminho_excel=caminho,
-                            tcode=tc,
-                            usuario=uid,
-                        )
-                        if roles_encontradas:
-                            sug_role = roles_encontradas[0].get("role")
-                    except Exception:
-                        pass
                 tcodes_all.append({
                     "usuario": uid,
                     "tcode": tc,
                     "rc": t.get("rc"),
                     "data": t.get("data"),
                     "hora": t.get("hora"),
-                    "sugestao_role": sug_role,
-                    "roles_encontradas": roles_encontradas,
+                    "sugestao_role": None,
+                    "roles_encontradas": [],
                 })
 
             for o in objs_u:
-                o_enr = mod_su53.enriquecer_objeto_com_proposta(o, caminho, uid)
+                obj_nome = o.get("objeto")
+                motivo_gov = gov_fn(obj_nome) if callable(gov_fn) else None
                 objetos_all.append({
                     "usuario": uid,
-                    "aplicacao": o_enr.get("aplicacao") or "",
-                    "nome_aplicacao": o_enr.get("nome_aplicacao") or "",
-                    "objeto": o_enr.get("objeto"),
-                    "descricao": o_enr.get("descricao") or "",
-                    "rc": o_enr.get("rc_mais_recente"),
-                    "data_hora": o_enr.get("data_hora_recente"),
-                    "programa": o_enr.get("programa") or "",
-                    "linha": o_enr.get("linha") or 0,
-                    "total_ocorrencias": o_enr.get("total_ocorrencias") or 1,
+                    "aplicacao": o.get("aplicacao") or "",
+                    "nome_aplicacao": o.get("nome_aplicacao") or "",
+                    "objeto": obj_nome,
+                    "descricao": o.get("descricao") or "",
+                    "rc": o.get("rc_mais_recente"),
+                    "data_hora": o.get("data_hora_recente"),
+                    "programa": o.get("programa") or "",
+                    "linha": o.get("linha") or 0,
+                    "total_ocorrencias": o.get("total_ocorrencias") or 1,
                     "campos": [
                         {"campo": f, "valor": v}
-                        for f, v in (o_enr.get("campos_relevantes") or [])
+                        for f, v in (o.get("campos_relevantes") or [])
                     ],
-                    "campos_formatados": ", ".join([f"{f} = {v}" for f, v in (o_enr.get("campos_relevantes") or [])]),
-                    "funcoes_proposta": o_enr.get("funcoes_proposta") or [],
-                    "funcao_proposta": o_enr.get("funcao_proposta"),
-                    "relatorio": mod_su53.formatar_relatorio_erro_aplicacao(o_enr),
+                    "campos_formatados": ", ".join([f"{f} = {v}" for f, v in (o.get("campos_relevantes") or [])]),
+                    "funcoes_proposta": [],
+                    "funcao_proposta": None,
+                    "bloqueado_governanca": bool(motivo_gov),
+                    "motivo_governanca": motivo_gov,
                 })
 
             usuarios_resumo.append({
@@ -552,7 +712,12 @@ def diagnostico_su53(
             })
 
         users_with_errors = sum(1 for u in usuarios_resumo if u["total_erros"] > 0)
-        return {
+        resumo_out = (
+            [u for u in usuarios_resumo if u["total_erros"] > 0 or u.get("erro_rfc")]
+            if apenas_erros
+            else usuarios_resumo
+        )
+        payload: Dict[str, Any] = {
             "ok": True,
             "modo": "departamento",
             "departamento": dep_alvo,
@@ -564,13 +729,15 @@ def diagnostico_su53(
             "total_erros_buffer": total_erros_all,
             "total_transacoes": len(tcodes_all),
             "total_objetos": len(objetos_all),
-            "usuarios_resumo": usuarios_resumo,
+            "usuarios_resumo": resumo_out,
             "transacoes": tcodes_all,
-            "transacoes_bloqueadas": tcodes_all,
             "objetos": objetos_all,
-            "objetos_em_falta": objetos_all,
             "message": f"Diagnóstico SU53 concluído para o departamento '{dep_alvo}' em {env_clean}: {len(users_to_check)} utilizadores analisados, {users_with_errors} com falhas ({len(tcodes_all)} transações e {len(objetos_all)} objetos).",
         }
+        if not apenas_erros:
+            payload["transacoes_bloqueadas"] = tcodes_all
+            payload["objetos_em_falta"] = objetos_all
+        return payload
 
     if tcode_atribuir:
         tc_alvo = tcode_atribuir.strip().upper()
@@ -628,11 +795,15 @@ def diagnostico_su53(
         mod_su53.enriquecer_objeto_com_proposta(o, caminho, u_clean)
         for o in objetos
     ]
-    objetos_detalhes = [
-        {
+    gov_fn = getattr(mod_su53, "validar_restricao_seguranca_objeto", None)
+    objetos_detalhes = []
+    for o in objetos_enriquecidos:
+        obj_nome = o.get("objeto")
+        motivo_gov = gov_fn(obj_nome) if callable(gov_fn) else None
+        objetos_detalhes.append({
             "aplicacao": o.get("aplicacao") or "",
             "nome_aplicacao": o.get("nome_aplicacao") or "",
-            "objeto": o.get("objeto"),
+            "objeto": obj_nome,
             "descricao": o.get("descricao") or "",
             "rc": o.get("rc_mais_recente"),
             "data_hora": o.get("data_hora_recente"),
@@ -646,13 +817,13 @@ def diagnostico_su53(
             "campos_formatados": ", ".join([f"{f} = {v}" for f, v in (o.get("campos_relevantes") or [])]),
             "funcoes_proposta": o.get("funcoes_proposta") or [],
             "funcao_proposta": o.get("funcao_proposta"),
+            "bloqueado_governanca": bool(motivo_gov),
+            "motivo_governanca": motivo_gov,
             "relatorio": mod_su53.formatar_relatorio_erro_aplicacao(o),
-        }
-        for o in objetos_enriquecidos
-    ]
+        })
 
     total_erros_count = len(erros)
-    return {
+    payload_u: Dict[str, Any] = {
         "ok": True,
         "usuario": u_clean,
         "target_env": env_clean,
@@ -661,11 +832,13 @@ def diagnostico_su53(
         "total_transacoes": len(tcodes_detalhes),
         "total_objetos": len(objetos_detalhes),
         "transacoes": tcodes_detalhes,
-        "transacoes_bloqueadas": tcodes_detalhes,
         "objetos": objetos_detalhes,
-        "objetos_em_falta": objetos_detalhes,
         "message": f"Diagnóstico SU53 concluído para {u_clean} em {env_clean}. {len(tcodes_detalhes)} transações e {len(objetos_detalhes)} objetos com falha.",
     }
+    if not apenas_erros:
+        payload_u["transacoes_bloqueadas"] = tcodes_detalhes
+        payload_u["objetos_em_falta"] = objetos_detalhes
+    return payload_u
 
 
 def atribuir_objetos_e_funcoes_su53(

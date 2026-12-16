@@ -102,6 +102,8 @@ class F110ServiceTests(TestCase):
         self.assertNotIn("SEL_KRED", by_name)
         self.assertEqual(by_name["PAR_TEX1"]["LOW"], "BKPF-BELNR")
         self.assertEqual(by_name["PAR_LIS1"]["LOW"], "7200000156")
+        self.assertEqual(by_name["PAR_FDEB"]["LOW"], "20260901")
+        self.assertEqual(by_name["PAR_NEDA"]["LOW"], "20260901")
 
     def test_build_f110_selection_params_for_payment_unticks_proposal(self) -> None:
         params = f110_service._build_f110_selection_params(

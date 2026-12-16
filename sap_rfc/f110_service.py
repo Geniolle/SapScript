@@ -426,6 +426,7 @@ def _build_f110_selection_params(
         _rsparam("PAR_XVL", "P", "X" if proposal_run else ""),
         _rsparam("PAR_BUDA", "P", posting_date_sap),
         _rsparam("PAR_GRDA", "P", posting_date_sap),
+        _rsparam("PAR_FDEB", "P", next_due_date_sap),
         _rsparam("PAR_NEDA", "P", next_due_date_sap),
         _rsparam("PAR_ZWE", "P", payment_method),
         _rsparam("PAR_TEX1", "P", "BKPF-BELNR"),
